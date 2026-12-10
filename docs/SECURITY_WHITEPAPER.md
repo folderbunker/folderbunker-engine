@@ -131,7 +131,7 @@ Version 2.0 · 10 December 2026 · Vault format 2 · Engine 0.2.0
 - **A fingerprint or face can be forced, and a device PIN is short.** A biometric shortcut is only as strong as the device's unlock, which someone can compel or watch you type. Your FolderBunker password is a separate secret that only you know.
 - **One way in is one thing to protect.** Every extra unlock path is another place an attacker can try. With password only, there is exactly one secret to keep safe, plus the recovery key you store offline.
 
-The trade-off is convenience: you type the password each time you unlock. Versions that had Touch ID or Windows Hello unlock (Mac before 0.2, Windows before 0.3) left a sealed copy of the password on the device; current versions overwrite and delete it, and delete its device key, every time they start.
+The trade-off is convenience: you type the password each time you unlock. Versions that had Touch ID or Windows Hello unlock (Mac 0.2.0 and earlier, Windows 0.3.0 and earlier) left a sealed copy of the password on the device; current versions overwrite and delete it, and delete its device key, every time they start.
 
 **5.16** **Settings are protected too.** Changing a setting that could weaken the vault (auto-lock, showing the vault as a normal folder, the password, moving the folder) needs the vault's password, even while the vault is unlocked. Wrong passwords there count like wrong unlocks (5.9).
 
