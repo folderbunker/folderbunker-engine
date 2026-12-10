@@ -7,6 +7,13 @@
 //!   fbvault ls     <vault-dir> [folder/path]
 //!   fbvault get    <vault-dir> <path/to/file> <out-file>
 //!   fbvault usage  <vault-dir>                   (total plain size of all files)
+//!   fbvault check  <vault-dir>                   (format 2: whole-vault integrity report)
+//!   fbvault accept <vault-dir>                   (format 2: re-sign the vault as it is now)
+//!   fbvault upgrade <vault-dir>                  (format 1 -> 2, no file is re-encrypted)
+//!   fbvault downgrade <vault-dir>                (format 2 -> 1)
+//!   fbvault rekey  <vault-dir>                   (new master key; FB_NEW_PASSWORD optional)
+//!   fbvault rekey-resume <vault-dir>             (finish an interrupted re-key)
+//!   fbvault rekey-cancel <vault-dir>             (roll back an interrupted re-key)
 //!
 //! The password is read from the FB_PASSWORD environment variable,
 //! or typed when asked.
@@ -16,9 +23,10 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use folderbunker_core::file::{decrypt_stream, encrypt_stream, plain_len};
+use folderbunker_core::file::plain_len;
+use folderbunker_core::store;
 use folderbunker_core::tree::{disk, DirId, EntryKind, Tree, ROOT_DIR_ID};
-use folderbunker_core::vault::{parse_config, KdfCost, Vault, CONFIG_FILE};
+use folderbunker_core::vault::{KdfCost, Vault, CONFIG_FILE};
 use folderbunker_core::{Error, Result};
 
 fn password() -> String {
@@ -42,8 +50,7 @@ fn cost() -> KdfCost {
 }
 
 fn unlock(dir: &Path) -> Result<Vault> {
-    let cfg = parse_config(&fs::read_to_string(dir.join(CONFIG_FILE))?)?;
-    Vault::unlock_with_password(cfg, &password())
+    Vault::unlock_with_password(store::load_config(dir)?, &password())
 }
 
 fn usage_total(root: &Path, t: &Tree, id: &DirId) -> Result<u64> {
@@ -62,23 +69,32 @@ fn usage_total(root: &Path, t: &Tree, id: &DirId) -> Result<u64> {
 }
 
 fn run(args: &[String]) -> Result<()> {
-    let usage = || Error::Invalid("usage: fbvault create|mkdir|put|ls|get|usage|nuke|nuke-vault <vault-dir> ...".into());
+    let usage = || Error::Invalid("usage: fbvault create|mkdir|put|ls|get|usage|check|accept|upgrade|downgrade|rekey|rekey-resume|rekey-cancel|nuke|nuke-vault <vault-dir> ...".into());
     let cmd = args.first().ok_or_else(usage)?;
     let dir = PathBuf::from(args.get(1).ok_or_else(usage)?);
     if cmd == "create" {
         if dir.join(CONFIG_FILE).exists() {
             return Err(Error::Invalid("a vault already exists here".into()));
         }
-        fs::create_dir_all(&dir)?;
-        let c = Vault::create(&password(), cost())?;
-        disk::init_root(&dir, &c.vault.tree())?;
-        fs::write(dir.join(CONFIG_FILE), c.vault.to_json()?)?;
-        println!("Vault created.");
+        let c = store::create(&dir, &password(), cost())?;
+        println!("Vault created (format {}).", c.vault.format());
         println!("Recovery key (write it down, it is shown only once):");
         println!("  {}", c.recovery_key.as_str());
         return Ok(());
     }
-    let v = unlock(&dir)?;
+    if cmd == "rekey-cancel" {
+        store::rekey_cancel(&dir)?;
+        println!("re-key cancelled; the vault is as it was before");
+        return Ok(());
+    }
+    if cmd == "rekey-resume" {
+        let new = store::rekey_unlock(&dir, Some(&password()), None)?;
+        let v = store::rekey_resume(&dir, new, None, &mut |p| eprint!("\r{}/{} files", p.done, p.total))?;
+        eprintln!();
+        println!("re-key finished (key epoch {})", v.config.key_epoch);
+        return Ok(());
+    }
+    let mut v = unlock(&dir)?;
     let t = v.tree();
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(usage);
     match cmd.as_str() {
@@ -98,9 +114,7 @@ fn run(args: &[String]) -> Result<()> {
             for f in &args[3..] {
                 let p = Path::new(f);
                 let name = p.file_name().and_then(|n| n.to_str()).ok_or_else(usage)?;
-                let enc = t.names().encrypt(&target, name)?;
-                let out = BufWriter::new(File::create(disk::storage(&dir, &t, &target).join(&enc))?);
-                encrypt_stream(t.content_key(), BufReader::new(File::open(p)?), out)?;
+                disk::write_file(&dir, &t, &target, name, BufReader::new(File::open(p)?), true)?;
                 println!("added {name}");
             }
         }
@@ -120,9 +134,7 @@ fn run(args: &[String]) -> Result<()> {
             let mut parts = Tree::split(arg(2)?);
             let name = parts.pop().ok_or_else(usage)?;
             let id = disk::resolve_dir(&dir, &t, &parts)?;
-            let enc = t.names().encrypt(&id, name)?;
-            let input = BufReader::new(File::open(disk::storage(&dir, &t, &id).join(enc))?);
-            decrypt_stream(t.content_key(), input, BufWriter::new(File::create(arg(3)?)?))?;
+            disk::read_file(&dir, &t, &id, name, BufWriter::new(File::create(arg(3)?)?))?;
             println!("wrote {}", arg(3)?);
         }
         "nuke" => {
@@ -135,6 +147,43 @@ fn run(args: &[String]) -> Result<()> {
         "nuke-vault" => {
             folderbunker_core::nuke::nuke_vault(&dir)?;
             println!("nuked the vault at {}", dir.display());
+        }
+        "check" => {
+            let c = store::check(&dir, &mut v, None)?;
+            if v.format() < 2 {
+                println!("format 1: no whole-vault integrity data (run `fbvault upgrade`)");
+            } else if c.is_clean() {
+                println!("ok: format 2, change counter {}", c.report.counter);
+            } else {
+                for i in &c.report.issues {
+                    println!("{:?}: /{}", i.kind, i.path);
+                }
+                return Err(Error::Integrity(format!("{} issue(s)", c.report.issues.len())));
+            }
+        }
+        "accept" => {
+            let c = store::accept_changes(&dir, &v, None)?;
+            println!("re-signed; change counter {}", c.report.counter);
+        }
+        "upgrade" => {
+            store::upgrade(&dir, &mut v, None)?;
+            println!("upgraded to format 2 (old config kept as {CONFIG_FILE}.v1)");
+        }
+        "downgrade" => {
+            store::downgrade(&dir, &mut v, None)?;
+            println!("back to format 1");
+        }
+        "rekey" => {
+            let pw = password();
+            let new_pw = std::env::var("FB_NEW_PASSWORD").ok();
+            let (new, rk) = v.rekeyed(&pw, new_pw.as_deref(), cost(), true)?;
+            if let Some(rk) = &rk {
+                println!("New recovery key (write it down, it is shown only once):");
+                println!("  {}", rk.as_str());
+            }
+            let v2 = store::rekey(&dir, &mut v, new, None, &mut |p| eprint!("\r{}/{} files", p.done, p.total))?;
+            eprintln!();
+            println!("re-keyed (key epoch {})", v2.config.key_epoch);
         }
         "usage" => {
             let total = usage_total(&dir, &t, &ROOT_DIR_ID)?;

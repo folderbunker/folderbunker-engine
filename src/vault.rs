@@ -20,6 +20,10 @@ pub const CONFIG_FILE: &str = "vault.fbk.json";
 const INFO_CONTENT: &[u8] = b"FolderBunker v1 content key";
 const INFO_NAMES: &[u8] = b"FolderBunker v1 name key";
 const INFO_DIR_PATH: &[u8] = b"FolderBunker v1 dir path key";
+const INFO_CONFIG_MAC: &[u8] = b"FolderBunker v2 config mac key";
+const INFO_MANIFEST: &[u8] = b"FolderBunker v2 manifest key";
+const INFO_PREVIOUS: &[u8] = b"FolderBunker v2 previous key";
+const CONFIG_MAC_PREFIX: &[u8] = b"FolderBunker v2 config\0";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VaultConfig {
@@ -31,6 +35,59 @@ pub struct VaultConfig {
     pub recovery: RecoverySlot,
     #[serde(default)]
     pub members: Vec<MemberSlot>,
+    /// Format 2, only while a re-key finishes: the previous epoch's master key, sealed under
+    /// this epoch's (VAULT_FORMAT.md 7.3). Removed once the old data is gone.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub prev: Option<String>,
+    /// Format 2: HMAC-SHA-256 over every other field (VAULT_FORMAT.md 6.2).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mac: Option<String>,
+}
+
+/// RFC 8785 style canonical JSON for the values a config holds (objects with sorted keys,
+/// arrays, strings, integers, booleans, null), so every app computes the same MAC.
+fn canonical(v: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).expect("string"));
+                out.push(':');
+                canonical(&m[k.as_str()], out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(x, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&serde_json::to_string(other).expect("scalar")),
+    }
+}
+
+impl VaultConfig {
+    /// The bytes the config MAC covers: a fixed prefix, then the config without `mac` as canonical JSON.
+    pub fn mac_input(&self) -> Result<Vec<u8>> {
+        let mut c = self.clone();
+        c.mac = None;
+        let mut s = String::new();
+        canonical(&serde_json::to_value(&c)?, &mut s);
+        let mut b = CONFIG_MAC_PREFIX.to_vec();
+        b.extend_from_slice(s.as_bytes());
+        Ok(b)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,6 +226,8 @@ impl Vault {
                 wrap: recovery.public().wrap(master.as_slice(), &slot_aad(&vault_id, 1, "recovery"))?,
             },
             members: vec![],
+            prev: None,
+            mac: None,
         };
         config.password = Some(Self::make_password_slot(&config, &master, password, cost)?);
         Ok(Created {
@@ -199,6 +258,11 @@ impl Vault {
 
     pub fn unlock_with_password(config: VaultConfig, password: &str) -> Result<Vault> {
         Self::check_version(&config)?;
+        let m = Self::password_master(&config, password)?;
+        Vault { master: m, config }.verified()
+    }
+
+    fn password_master(config: &VaultConfig, password: &str) -> Result<Zeroizing<[u8; 32]>> {
         let slot = config.password.as_ref().ok_or(Error::BadCredentials)?;
         if slot.kdf != "argon2id" {
             return Err(Error::Invalid(format!("unknown kdf {}", slot.kdf)));
@@ -207,7 +271,16 @@ impl Vault {
         let kek = password_kek(password, &unb64(&slot.salt)?, cost)?;
         let aad = slot_aad(&config.vault_id, config.key_epoch, "password");
         let m = open(&kek, &unb64(&slot.sealed)?, &aad, Error::BadCredentials)?;
-        Ok(Vault { master: Zeroizing::new(to_array(&m)?), config })
+        Ok(Zeroizing::new(to_array(&m)?))
+    }
+
+    /// Check `password` against this unlocked vault's password slot.
+    pub fn check_password(&self, password: &str) -> Result<()> {
+        if *Self::password_master(&self.config, password)? == *self.master {
+            Ok(())
+        } else {
+            Err(Error::BadCredentials)
+        }
     }
 
     pub fn unlock_with_recovery_key(config: VaultConfig, recovery_key: &str) -> Result<Vault> {
@@ -215,7 +288,7 @@ impl Vault {
         let id = Identity::from_seed(decode_recovery_key(recovery_key)?);
         let aad = slot_aad(&config.vault_id, config.key_epoch, "recovery");
         let m = id.unwrap(&config.recovery.wrap, &aad)?;
-        Ok(Vault { master: Zeroizing::new(to_array(&m)?), config })
+        Vault { master: Zeroizing::new(to_array(&m)?), config }.verified()
     }
 
     pub fn unlock_as_member(config: VaultConfig, me: &Identity) -> Result<Vault> {
@@ -228,7 +301,7 @@ impl Vault {
             .ok_or_else(|| Error::NoSuchMember(my_id.clone()))?;
         let aad = slot_aad(&config.vault_id, config.key_epoch, &format!("member {my_id}"));
         let m = me.unwrap(&slot.wrap, &aad)?;
-        Ok(Vault { master: Zeroizing::new(to_array(&m)?), config })
+        Vault { master: Zeroizing::new(to_array(&m)?), config }.verified()
     }
 
     /// Re-open a vault from a master key the app kept, for example one wrapped by the
@@ -236,7 +309,145 @@ impl Vault {
     /// here; use `store::unlock_with_master_key`, which checks it against the vault on disk.
     pub fn from_master_key(config: VaultConfig, master: &[u8; 32]) -> Result<Vault> {
         Self::check_version(&config)?;
-        Ok(Vault { master: Zeroizing::new(*master), config })
+        Vault { master: Zeroizing::new(*master), config }.verified()
+    }
+
+    /// Format 2: check the config MAC before anything else uses the config (VAULT_FORMAT.md 6.2).
+    /// Format 1 has no MAC and passes unchanged.
+    fn verified(self) -> Result<Vault> {
+        if self.config.format >= 2 {
+            let mac = self.config.mac.as_deref().ok_or(Error::ConfigTampered)?;
+            let expected = self.config_mac()?;
+            let given = unb64(mac).map_err(|_| Error::ConfigTampered)?;
+            if !subtle_eq(&given, &expected) {
+                return Err(Error::ConfigTampered);
+            }
+        }
+        Ok(self)
+    }
+
+    fn config_mac(&self) -> Result<[u8; 32]> {
+        use hmac::{Hmac, Mac};
+        let key: [u8; 32] = hkdf(self.master.as_slice(), INFO_CONFIG_MAC);
+        let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key).expect("any key length");
+        m.update(&self.config.mac_input()?);
+        Ok(m.finalize().into_bytes().into())
+    }
+
+    /// The key that seals folder manifests and the state file (format 2).
+    pub fn manifest_key(&self) -> [u8; 32] {
+        hkdf(self.master.as_slice(), INFO_MANIFEST)
+    }
+
+    /// Format 2 vaults keep manifests; this is what their `Tree` needs.
+    pub fn integrity(&self) -> crate::integrity::Integrity {
+        crate::integrity::Integrity {
+            key: self.manifest_key(),
+            vault_id: self.config.vault_id.clone(),
+            epoch: self.config.key_epoch,
+        }
+    }
+
+    /// Format version of this vault (1 or 2).
+    pub fn format(&self) -> u32 {
+        self.config.format
+    }
+
+    /// Switch the format in memory (the caller writes the config; see `store::upgrade`, `store::downgrade`).
+    pub(crate) fn set_format(&mut self, format: u32) {
+        self.config.format = format;
+        if format < 2 {
+            self.config.mac = None;
+            self.config.prev = None;
+        }
+    }
+
+    /// During a re-key: the previous epoch's master key, kept in the config until the old data is gone.
+    pub fn previous_master(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        let Some(sealed) = &self.config.prev else { return Ok(None) };
+        let key: [u8; 32] = hkdf(self.master.as_slice(), INFO_PREVIOUS);
+        let aad = slot_aad(&self.config.vault_id, self.config.key_epoch, "previous");
+        let m = open(&key, &unb64(sealed)?, &aad, Error::Tampered)?;
+        Ok(Some(Zeroizing::new(to_array(&m)?)))
+    }
+
+    /// The previous epoch's vault, rebuilt from `previous_master` (same config apart from epoch).
+    pub fn previous_vault(&self) -> Result<Option<Vault>> {
+        Ok(self.previous_master()?.map(|m| {
+            let mut config = self.config.clone();
+            config.key_epoch -= 1;
+            config.prev = None;
+            Vault { config, master: m }
+        }))
+    }
+
+    pub fn forget_previous(&mut self) {
+        self.config.prev = None;
+    }
+
+    /// Make the re-keyed vault (VAULT_FORMAT.md 7): a new master key, key epoch + 1, the password
+    /// slot made again (with `new_password` if given), the recovery slot wrapped for a new
+    /// recovery key (`new_recovery`) or the same one, members re-wrapped, and the old master
+    /// key kept sealed in `prev` until the old data is gone. Nothing is written here.
+    pub fn rekeyed(&self, password: &str, new_password: Option<&str>, cost: KdfCost, new_recovery: bool) -> Result<(Vault, Option<Zeroizing<String>>)> {
+        self.rekeyed_inner(password, new_password, cost, new_recovery, None)
+    }
+
+    /// Remove a teammate (format 2): like `rekeyed`, without their member slot. Pass the result
+    /// to `store::rekey`, so every file is re-encrypted and their old copy of the key opens nothing new.
+    pub fn rekeyed_without_member(&self, member_id: &str, password: &str, cost: KdfCost) -> Result<Vault> {
+        if !self.config.members.iter().any(|m| m.id == member_id) {
+            return Err(Error::NoSuchMember(member_id.into()));
+        }
+        Ok(self.rekeyed_inner(password, None, cost, false, Some(member_id))?.0)
+    }
+
+    fn rekeyed_inner(
+        &self,
+        password: &str,
+        new_password: Option<&str>,
+        cost: KdfCost,
+        new_recovery: bool,
+        drop_member: Option<&str>,
+    ) -> Result<(Vault, Option<Zeroizing<String>>)> {
+        self.check_password(password)?;
+        let new_master = Zeroizing::new(random::<32>());
+        let epoch = self.config.key_epoch + 1;
+        let vid = self.config.vault_id.clone();
+        let mut recovery_key = None;
+        let recovery = if new_recovery {
+            let seed = Zeroizing::new(random::<32>());
+            let id = Identity::from_seed(*seed);
+            recovery_key = Some(Zeroizing::new(encode_recovery_key(&seed)));
+            RecoverySlot {
+                public: id.public().clone(),
+                wrap: id.public().wrap(new_master.as_slice(), &slot_aad(&vid, epoch, "recovery"))?,
+            }
+        } else {
+            RecoverySlot {
+                public: self.config.recovery.public.clone(),
+                wrap: self.config.recovery.public.wrap(new_master.as_slice(), &slot_aad(&vid, epoch, "recovery"))?,
+            }
+        };
+        let mut members = vec![];
+        for m in self.config.members.iter().filter(|m| Some(m.id.as_str()) != drop_member) {
+            let aad = slot_aad(&vid, epoch, &format!("member {}", m.id));
+            members.push(MemberSlot { wrap: m.public.wrap(new_master.as_slice(), &aad)?, ..m.clone() });
+        }
+        let prev_key: [u8; 32] = hkdf(new_master.as_slice(), INFO_PREVIOUS);
+        let prev = b64(&seal(&prev_key, self.master.as_slice(), &slot_aad(&vid, epoch, "previous")));
+        let mut config = VaultConfig {
+            format: FORMAT_VERSION,
+            vault_id: vid,
+            key_epoch: epoch,
+            password: None,
+            recovery,
+            members,
+            prev: Some(prev),
+            mac: None,
+        };
+        config.password = Some(Self::make_password_slot(&config, &new_master, new_password.unwrap_or(password), cost)?);
+        Ok((Vault { config, master: new_master }, recovery_key))
     }
 
     /// A copy of the master key, for an app that keeps it in a hardware-protected store.
@@ -252,9 +463,11 @@ impl Vault {
         NameCipher::new(hkdf(self.master.as_slice(), INFO_NAMES))
     }
 
-    /// Maps folder ids to where their contents are stored.
+    /// Maps folder ids to where their contents are stored. For a format 2 vault the tree
+    /// also keeps the folder manifests and state file up to date.
     pub fn tree(&self) -> crate::tree::Tree {
-        crate::tree::Tree::new(hkdf(self.master.as_slice(), INFO_DIR_PATH), self.content_key(), self.name_cipher())
+        let t = crate::tree::Tree::new(hkdf(self.master.as_slice(), INFO_DIR_PATH), self.content_key(), self.name_cipher());
+        if self.config.format >= 2 { t.with_integrity(self.integrity()) } else { t }
     }
 
     /// The Argon2id cost of this vault's password slot, if it has one.
@@ -270,13 +483,23 @@ impl Vault {
     /// Re-make the password slot with the same password and a new cost (new salt, same
     /// master key, so no file needs re-encrypting). Checks the password first.
     pub fn set_password_cost(&mut self, password: &str, cost: KdfCost) -> Result<()> {
-        Vault::unlock_with_password(self.config.clone(), password)?;
+        self.check_password(password)?;
         self.change_password(password, cost)
     }
 
     pub fn change_password(&mut self, new_password: &str, cost: KdfCost) -> Result<()> {
         self.config.password = Some(Self::make_password_slot(&self.config, &self.master, new_password, cost)?);
         Ok(())
+    }
+
+    /// Make a new recovery key for the same master key (the old recovery key stops working for
+    /// this config; files are not re-encrypted, so use `rekeyed` if the old key may have leaked).
+    pub fn reset_recovery_key(&mut self) -> Result<Zeroizing<String>> {
+        let seed = Zeroizing::new(random::<32>());
+        let id = Identity::from_seed(*seed);
+        let aad = slot_aad(&self.config.vault_id, self.config.key_epoch, "recovery");
+        self.config.recovery = RecoverySlot { public: id.public().clone(), wrap: id.public().wrap(self.master.as_slice(), &aad)? };
+        Ok(Zeroizing::new(encode_recovery_key(&seed)))
     }
 
     /// Give a teammate access. Returns their FolderBunker ID.
@@ -324,9 +547,21 @@ impl Vault {
         Ok(Rotation { old_content_key })
     }
 
+    /// The config as written to disk. A format 2 config gets a fresh MAC here, so every
+    /// change (password, cost, slots) is covered.
     pub fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(&self.config)?)
+        let mut c = self.config.clone();
+        if c.format >= 2 {
+            c.mac = Some(b64(&self.config_mac()?));
+        } else {
+            c.mac = None;
+        }
+        Ok(serde_json::to_string_pretty(&c)?)
     }
+}
+
+fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 pub fn parse_config(json: &str) -> Result<VaultConfig> {

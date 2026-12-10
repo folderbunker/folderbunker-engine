@@ -1,0 +1,2 @@
+hello.txt was saved again, then its older encrypted copy was put back in its place.
+The unlock check is clean (listings match); opening hello.txt must fail as Changed (an older or swapped version).

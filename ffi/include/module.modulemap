@@ -1,0 +1,5 @@
+module FolderBunkerEngine {
+    header "folderbunker.h"
+    link "folderbunker_ffi"
+    export *
+}

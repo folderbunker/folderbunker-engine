@@ -1,11 +1,11 @@
 # FolderBunker Security Whitepaper
 
-Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
+Version 2.0 · 10 December 2026 · Vault format 2 · Engine 0.2.0
 
 
 ## 1. Summary
 
-**1.1** FolderBunker turns one folder into an encrypted vault. Every file inside it is encrypted on your own device before it is written to disk, with its own random key. File and folder names, and the shape of the folder tree, are encrypted too. Nothing is sent to FolderBunker: there is no account, no server copy of your files and no copy of your keys.
+**1.1** FolderBunker turns one folder into an encrypted vault. Every file inside it is encrypted on your own device before it is written to disk, with its own random key. File and folder names, and the shape of the folder tree, are encrypted too. Since format 2 the vault also protects itself as a whole: deleting, swapping, putting back or rolling back files, or tampering with the settings file, is detected when the vault is unlocked. Nothing is sent to FolderBunker: there is no account, no server copy of your files and no copy of your keys.
 
 **1.2** This paper describes exactly how that works, so that you, or anyone you trust, can check it. It names every algorithm and parameter, explains which attacks the design resists, and lists, just as plainly, what it does not protect against.
 
@@ -19,6 +19,7 @@ Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
 | Key derivation | HKDF-SHA-256 | RFC 5869 |
 | Password | Argon2id v1.3, 1 GiB memory per guess (2 GiB optional) | RFC 9106 |
 | Recovery key | Hybrid X25519 + ML-KEM-1024 | RFC 7748, NIST FIPS 203 |
+| Whole-vault integrity | HMAC-SHA-256 over the settings file; AES-256-GCM sealed folder manifests forming a SHA-256 hash tree; a sealed change counter | RFC 2104, RFC 8785, FIPS 180-4 |
 
 **1.4** In short: a 256-bit random master key protects everything. Your password unlocks it through deliberately slow, memory-hard hashing. A printed recovery key unlocks it through a hybrid of classical and post-quantum public-key cryptography, so an attacker would have to break both.
 
@@ -26,13 +27,13 @@ Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
 
 ## 2. Scope and status
 
-**2.1** This paper covers vault format version 1, as specified byte by byte in `docs/VAULT_FORMAT.md`, and the FolderBunker engine version 0.1.0 (Rust, licensed GPL-3.0-or-later). It also describes how the FolderBunker apps for Windows and Mac use that engine.
+**2.1** This paper covers vault format version 2, as specified byte by byte in `docs/VAULT_FORMAT.md`, and the FolderBunker engine version 0.2.0 (Rust, licensed GPL-3.0-or-later). It also describes how the FolderBunker apps for Windows and Mac use that engine. Format 2 keeps every byte of format 1 and adds whole-vault integrity (section 7A) and re-keying (8.8). Format 1 vaults still open, and are upgraded in place on request, without re-encrypting any file (8.10).
 
-**2.2** The Windows app uses the Rust engine directly. The Mac app has its own Swift implementation of the same format, built on Apple CryptoKit (AES-GCM, HKDF, HMAC, X25519 and ML-KEM-1024) plus FolderBunker's own Swift implementations of Argon2id (checked against the RFC 9106 test vector) and AES-SIV (built on CommonCrypto AES).
+**2.2** Both desktop apps now run the same Rust engine: the Windows app links it directly, and the Mac app calls it through a small C interface (`ffi/` in the engine repository). The Mac app's earlier Swift implementations of Argon2id and AES-SIV are retired, so there is one implementation of the cryptography to review, not two. (Mobile apps are not covered by this version of the paper.)
 
-**2.3** Shared reference vaults ("test vectors") made by the Rust engine and by the Mac app are part of the engine's test suite. Every app must open both, by password and by recovery key. This is checked automatically, so all apps read and write the same bytes.
+**2.3** Shared reference vaults ("test vectors") are part of the engine's test suite: format 1 vaults made by the Rust engine and by the earlier Swift implementation, a format 2 vault, a vault left in the middle of a re-key, and four deliberately tampered vaults, each with a note of exactly what an app must report. Every app must pass all of them. This is checked automatically on Windows, macOS and Linux.
 
-**2.4** Status, stated plainly: the engine and format have **not yet had an independent security audit**. One is planned, and its report will be published. Until then, FolderBunker should be treated as unaudited software.
+**2.4** Status, stated plainly: the engine and format have **not yet had an independent security audit**. One is planned, and its report will be published. Until then, FolderBunker should be treated as unaudited software. Meanwhile, every parser and the decryption code are fuzz tested continuously (11.4), and verified security bugs are rewarded (section 12).
 
 ## 3. Threat model
 
@@ -47,6 +48,7 @@ Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
 
 - **Confidentiality.** File contents, file names, folder names and the folder tree cannot be read without the password or the recovery key.
 - **Integrity of each file.** Any change to an encrypted file, including cutting it short or reordering its chunks, is detected, and the file refuses to open instead of returning altered data.
+- **Integrity of the whole vault (format 2).** Deleting a file or folder, putting back a deleted or older encrypted copy, swapping two files' contents, rolling the whole vault back to an earlier copy, or changing the settings file is detected and reported when the vault is unlocked or the file is opened (section 7A).
 - **No back door.** There is no master password, key escrow or server-side copy of any key. FolderBunker the company cannot open your vault, and cannot help anyone else do so.
 
 **3.3** FolderBunker does **not** defend against the following. These limits are explained further in section 10.
@@ -55,18 +57,22 @@ Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
 - A guessable password. Slow hashing makes each guess expensive, but it cannot save a password that is among the first few billion an attacker would try.
 - Someone who has your recovery key. It is a full key to the vault.
 - Copies of your files made outside the vault: originals left elsewhere, files saved to other folders by other apps, printouts, email attachments.
+- Someone who can write to the vault folder deleting or corrupting it. Format 2 detects such changes; it cannot prevent or undo them. Backups are your protection there.
 
 ## 4. Keys
 
 **4.1** **Master key.** Each vault has one master key: 32 bytes (256 bits) from the operating system's cryptographically secure random number generator. It is never written to disk in plain form; it is stored only in wrapped (encrypted) form, once for each way of unlocking the vault (section 5).
 
-**4.2** **Derived keys.** Three working keys are derived from the master key with HKDF-SHA-256 (empty salt), each with its own label, so that compromising one use never reveals another:
+**4.2** **Derived keys.** Working keys are derived from the master key with HKDF-SHA-256 (empty salt), each with its own label, so that compromising one use never reveals another. Format 2 adds the last three:
 
 | Key | Length | HKDF info label | Used for |
 |---|---|---|---|
 | Content key | 32 bytes | `FolderBunker v1 content key` | wrapping each file's key; sealing folder ids |
 | Name key | 64 bytes | `FolderBunker v1 name key` | AES-256-SIV encryption of names |
 | Dir path key | 32 bytes | `FolderBunker v1 dir path key` | HMAC for storage folder paths |
+| Config MAC key | 32 bytes | `FolderBunker v2 config mac key` | HMAC over the settings file (7A.2) |
+| Manifest key | 32 bytes | `FolderBunker v2 manifest key` | sealing folder manifests and the vault state (7A.3, 7A.4) |
+| Previous key | 32 bytes | `FolderBunker v2 previous key` | during a re-key only: sealing the old master key (8.8) |
 
 **4.3** **File keys.** Every file gets its own fresh random 256-bit key, stored in the file's header wrapped by the content key (section 6). Two files never share a key.
 
@@ -98,7 +104,7 @@ Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
 
 **5.7** **Automatic strengthening.** After a successful password unlock, if the slot is weaker than the preset chosen on that device, the app rebuilds the password slot with the same password, a new salt and the stronger cost. The master key does not change, so no files are re-encrypted. A slot is never weakened automatically.
 
-**5.8** **Changing the password** rewrites only the password slot. The master key, and therefore every file, stays the same (see 10.6 for what this means for old copies of the vault).
+**5.8** **Changing the password** rewrites only the password slot. The master key, and therefore every file, stays the same (see 10.6 for what this means for old copies of the vault, and 8.8 for Re-key, which changes the master key too).
 
 **5.9** **Wrong-password throttling.** After five wrong passwords in a row, the apps wait 30 seconds, plus 30 more for each further miss, up to 5 minutes, and report the failed attempts after the next successful unlock. This only slows someone typing into the app; against a stolen copy of the vault, the defence is Argon2id.
 
@@ -126,7 +132,7 @@ Version 1.3 · 10 December 2026 · Vault format 1 · Engine 0.1.0
 
 Changing the password, a recovery-key reset, or nuking the vault deletes the saved shortcut. Locking still locks; the shortcut only replaces typing the password.
 
-**5.16** **Reserved for later: team members.** The format already defines member slots that use the same hybrid wrap for a teammate's FolderBunker ID, and the rules for removing a member (a new master key and re-encryption of every file). Team sharing is switched off in version 1 apps.
+**5.16** **Reserved for later: team members.** The format already defines member slots that use the same hybrid wrap for a teammate's FolderBunker ID, and the rules for removing a member (a re-key, 8.8, which leaves the removed member's slot out). Team sharing is switched off in current apps.
 
 ## 6. File contents
 
@@ -164,9 +170,27 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 
 **7.4** Encrypted names longer than 220 characters are refused, so full paths stay within Windows' 260-character limit in typical locations.
 
+## 7A. Whole-vault integrity (format 2)
+
+**7A.1** Sections 6 and 7 stop anyone without the keys from reading or altering any single file, name or folder entry. Format 2 adds protection for the vault as a whole, against someone who can write to the vault folder but holds no key, for example through a shared or compromised cloud folder.
+
+**7A.2** **Settings file MAC.** The settings file `vault.fbk.json` carries an HMAC-SHA-256 over its whole content in canonical JSON form (RFC 8785), under the config MAC key. An app checks it right after unwrapping the master key, before it shows any file or wraps any key. A swapped recovery public key, a removed or added slot, a changed key generation or a deleted MAC therefore stops the unlock with a "settings file changed" message. A file that claims to be format 1 next to format 2 data, or on a computer that has seen the vault as format 2, is treated the same way, so the check cannot be switched off by downgrading.
+
+**7A.3** **Folder manifests.** Every folder's storage directory holds a manifest, `dir.fbm`, that lists its entries by encrypted name, with a fingerprint for each. A file's fingerprint is the SHA-256 of its 76-byte header, which holds a new random file key and nonce prefix every time the file is saved, so it names one exact version of the file; the GCM tags already bind every chunk to that header. A sub-folder's fingerprint is the SHA-256 digest of its own manifest. Manifests are sealed with AES-256-GCM under the manifest key, with the folder id as associated data, so they hide the folder tree and cannot be moved to another folder.
+
+**7A.4** **Vault state.** A sealed state file, `vault.fbs`, holds the vault id, the key generation, a change counter and the digest of the top folder's manifest. Because each manifest holds its sub-folders' digests, this single digest covers every file and folder in the vault, like the root of a hash tree. Each change by an app updates the affected manifests, their parents up to the top, and the state file with the counter increased by one.
+
+**7A.5** **Check at unlock.** After unlocking, the app compares every storage directory with its manifest and every manifest with its parent, reading only directory listings and small files. It reports items that are missing, items that are present but not listed (for example a deleted file's old copy put back), folders that changed, and damaged manifests. A file's fingerprint is checked whenever the file is opened, so a swapped file or an older copy of a file put back in its place is caught before it is shown.
+
+**7A.6** **Rollback.** Each computer remembers the highest change counter it has seen for each vault. A vault that comes back with a lower counter, for example an old copy restored from a sync service's history, is reported as older than the last one seen on this computer.
+
+**7A.7** **What the person decides.** Nothing is deleted by a check. The person can accept the vault as it is now (the app re-signs it), keep unexpected items hidden, or open an older version of a file deliberately. Each computer also keeps a copy of the last settings file that passed its MAC, so a deleted or damaged settings file can be put back without losing access.
+
+**7A.8** **The app's own crashes.** Before each change, an app notes the affected folders in a journal on the computer, outside the vault. If it crashes halfway, the next unlock rebuilds those folders' manifests before checking, so an interrupted save is never reported as tampering.
+
 ## 8. Lifecycle
 
-**8.1** **Atomic changes.** The configuration file is always replaced atomically (written to a temporary file, then renamed). Re-keying the whole vault (needed only when a team member is removed) is staged in a separate folder and committed by one atomic rename; an interrupted re-key is rolled back or finished automatically on the next unlock.
+**8.1** **Atomic changes.** The configuration file, manifests and state file are always replaced atomically (written to a temporary file, then renamed). Re-keying (8.8) is staged in a separate folder and committed by one atomic rename.
 
 **8.2** **Locking.** Locking erases the keys from the app's memory and removes the unlocked view of the files. The apps lock when you choose Lock, when you quit, when the screen locks, when the device sleeps, after an idle time (15 minutes by default, adjustable). Windows also has a Ctrl+Alt+L panic shortcut.
 
@@ -180,9 +204,16 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 2. encrypts the whole file again in place with a one-time key derived from a random 128-character password that is never stored (AES-256 in counter mode), and flushes to disk;
 3. truncates the file to zero, renames it to a random name and deletes it.
 
-**8.6** Nuking a whole vault first shreds `vault.fbk.json`, which holds every wrapped copy of the master key, so from that instant nothing in the vault can be decrypted even if a later step is interrupted. It asks for the vault password and for the word NUKE to be typed. The limits of Nuke are in 10.4.
+**8.6** Nuking a whole vault first shreds `vault.fbk.json`, which holds every wrapped copy of the master key, so from that instant nothing in the vault can be decrypted even if a later step is interrupted. It asks for the vault password and for the word NUKE to be typed. The limits of Nuke are in 10.4. In format 2, nuking an item also updates its folder's manifest, and nuking a vault also shreds the state file and the settings file backups.
 
 **8.7** **No network.** The encryption engine makes no network connections. The apps contact the payment provider (Polar) only to check a Premium licence key, about once a day; that request contains the licence key, an activation id and the computer's name as a label, never vault data, file names or keys.
+
+**8.8** **Re-key vault.** Settings > Password & Recovery offers "Re-key vault": a new random master key (next key generation), a new password slot (with the same or a new password), a recovery slot (re-wrapped for the existing recovery key, or for a new one), and every file, name and folder re-encrypted under the new keys. Use it if an old password or recovery key may have leaked, or after a device was lost: old copies of the vault from backups no longer open anything added after the re-key. It needs the current password and a clean integrity check.
+
+**8.9** **Safe resume.** A re-key writes the new vault beside the old one (`d.next/` and `vault.fbk.json.next`) and commits by one atomic rename of the settings file. The new settings file also carries the old master key, sealed under a key derived from the new one, so an interrupted re-key can be resumed, and finished, with the new password or new recovery key alone. Files already re-encrypted are kept; files are put in place only when complete. The old data is deleted only after everything in it has been carried over, including files another computer synced in during the re-key. While a re-key is in progress, other apps open the vault read-only. Before it commits, it can also be cancelled.
+
+**8.10** **Upgrading from format 1.** Format 2 changes no byte of format 1, so upgrading re-encrypts nothing. The app first opens every name, folder id and file header, and refuses to upgrade a vault that is already damaged, so damage is never sealed in as if it were whole. It keeps a copy of the format 1 settings file as `vault.fbk.json.v1`, writes the manifests and state file, then commits by writing the settings file as format 2 with its MAC. A crash before the commit leaves a working format 1 vault. Going back to format 1 is offered in Settings.
+
 
 ## 9. What a locked vault reveals
 
@@ -196,19 +227,26 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 
 **9.2** They cannot see file contents, file or folder names, which file is in which folder, or how folders are nested.
 
+**9.3** Format 2 adds one sealed manifest per storage directory and one sealed state file. Their sizes reveal only the number of entries in each folder, which is already visible, and the change counter and folder tree inside them are encrypted.
+
 ## 10. Known limitations
 
 **10.1** **No independent audit yet.** See 2.4. Until a third-party audit is published, the strongest evidence is the open source code, the byte-level specification and the cross-app test vectors.
 
 **10.2** **An unlocked device is not protected.** While a vault is unlocked, its files are readable by the logged-in user and by any software running as that user, including malware. Key material and decrypted data are in memory and could reach the system's swap or hibernation file. Lock the vault when you do not need it.
 
-**10.3** **Whole-vault integrity is per file, not global.** Each file, name and folder entry is authenticated, but there is no single signature over the whole vault in version 1. Someone who can write to the vault folder (for example through a shared cloud folder) cannot read or alter a file's contents undetected, but could delete an encrypted file, put back an older encrypted copy of a file, or swap the encrypted contents of two files in the same vault (file contents are not yet bound to their name). The configuration file is not yet covered by an overall MAC either, so such a person could delete or corrupt an unlock slot and lock you out; they cannot add a working slot or change your password, because that needs the master key. A MAC over the configuration is planned for a later format version.
+**10.3** **Whole-vault integrity: solved in format 2, with limits.** Format 1 authenticated each file, name and folder entry, but not the vault as a whole. Format 2 closes that gap (section 7A): deleted, re-added, swapped or rolled-back files, rolled-back folders, an older copy of the whole vault and a changed settings file are all detected. What remains:
+
+- Detection is not prevention. Someone who can write to the vault folder can still delete or damage it, and the app can report but not undo this. Keep backups.
+- Rolling back the whole vault is detected only on a computer that has opened the vault before. A computer that sees the vault for the first time has no earlier counter to compare with.
+- Vaults still in format 1 keep the format 1 behaviour until they are upgraded (8.10).
+- Accepting a reported change (7A.7) is the person's decision; the app explains what changed but cannot know whether it was wanted (for example a sync service restoring an older copy on purpose).
 
 **10.4** **Nuke cannot reach every copy.** SSDs and flash drives remap blocks internally, so overwritten data may survive inside the drive; there, destroying the keys is what makes recovery impossible. Copies outside the vault folder are not reached: cloud version history (iCloud, OneDrive, Google Drive, Dropbox), Time Machine, File History and other backups may still hold older encrypted copies. When one file is nuked from a vault that stays in use, the master key does not change, so an old backup copy of that file remains readable to anyone with the password or recovery key.
 
 **10.5** **Backups and sync history keep old vault copies.** This is usually what you want, but it means an old copy of the vault, with the password or recovery key valid at that time, can still be opened.
 
-**10.6** **Changing the password does not change the master key.** An old copy of `vault.fbk.json` (for example from a backup) still opens with the old password, and the master key it reveals also decrypts files added later. If you believe an old password or the recovery key has leaked, create a new vault and move your files into it, then nuke the old one. A one-step "re-key vault" option is planned.
+**10.6** **Changing the password does not change the master key; Re-key does.** An old copy of `vault.fbk.json` (for example from a backup) still opens with the old password, and the master key it reveals would also decrypt files added later. Format 2 adds "Re-key vault" (8.8): after a re-key, everything is encrypted under a new master key, so an old password or recovery key, and old settings file copies, open nothing added afterwards. Old backup copies of files that existed before the re-key remain readable with the old credentials, because no app can reach every backup; nuke the old backups if that matters.
 
 **10.7** **Code signing.** Current preview builds are not yet signed with a publisher certificate (the Mac build is ad-hoc signed and the Windows build is unsigned). Download them only from folderbunker.com and check the published SHA-256 checksums. Publisher-signed releases are planned before general availability.
 
@@ -239,16 +277,23 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 | ML-KEM-1024 | `libcrux-ml-kem` (Cryspen; formally verified implementation) |
 | Randomness | `rand` 0.8, `OsRng` |
 | Memory wiping | `zeroize` 1 |
+| Canonical JSON for the settings MAC | `serde_json` (with the engine's own RFC 8785 key ordering) |
 
-**11.2** On Mac, the app uses Apple CryptoKit for AES-GCM, HKDF, HMAC, X25519 and ML-KEM-1024 (macOS 26 and later), with Argon2id and AES-SIV implemented in Swift. Both implementations must open the shared test vaults made by the Rust engine, and the Rust engine must open the Mac app's.
+**11.2** On Mac, the app calls the same Rust engine through a C interface (`ffi/include/folderbunker.h`), built as a universal library for Apple silicon and Intel Macs. Apple CryptoKit is still used for Touch ID (Secure Enclave) shortcuts and to read vaults from the early preview format. Both apps must pass every shared test vault.
 
 **11.3** The engine's source code, the vault format specification and the test vaults are published under the GNU GPL v3 or later at <https://github.com/alpernesew-droid/folderbunker-engine>, so anyone can read, build and test them. The apps' user interfaces are separate.
+
+**11.4** **Fuzz testing.** Every parser that reads bytes an attacker could place in a vault folder (the settings file, folder manifests, the state file, encrypted names, recovery keys) and the file decryption code have fuzz tests (`cargo-fuzz`, `fuzz/` in the engine repository), which run on every change. The first run found one case where a manifest could be encoded in two ways; manifests must now be in exactly one canonical form.
 
 ## 12. Reporting a vulnerability
 
 **12.1** Please report security problems privately to **security@folderbunker.com**, not in a public issue. We acknowledge reports within 3 working days, give a first assessment within 10 working days, and aim to fix within 90 days, crediting the reporter unless they prefer otherwise. Good-faith research that follows the policy is welcome and will not face legal action. The full policy is in `SECURITY.md` in the engine repository.
 
-**12.2** This paper will be updated with each format version, and when the independent audit is published.
+**12.2** **Bug bounty.** The first person to report each verified security or cryptographic bug receives a free FolderBunker Family Vault lifetime licence, and is credited in the Hall of Fame below and in the engine's `README.md` (by name, handle or link, as they choose, or not at all). The rules are in `SECURITY.md`.
+
+**12.3** **Hall of Fame.** People who found and responsibly reported a verified security bug: none yet. Be the first.
+
+**12.4** This paper will be updated with each format version, and when the independent audit is published.
 
 ## 13. References
 
@@ -266,4 +311,8 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 
 **13.7** OWASP, *Password Storage Cheat Sheet* (Argon2id parameters).
 
-**13.8** FolderBunker, *Vault Format, version 1* (`docs/VAULT_FORMAT.md` in the engine repository).
+**13.8** FolderBunker, *Vault Format, version 2* (`docs/VAULT_FORMAT.md` in the engine repository).
+
+**13.9** IETF RFC 8785, *JSON Canonicalization Scheme (JCS)*, 2020.
+
+**13.10** IETF RFC 2104, *HMAC: Keyed-Hashing for Message Authentication*, 1997.

@@ -1,0 +1,2 @@
+The config's recovery public key was replaced with someone else's.
+Unlocking with the password must fail as ConfigTampered, before any key is re-wrapped.

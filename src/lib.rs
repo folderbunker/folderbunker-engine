@@ -7,6 +7,8 @@
 pub mod error;
 pub mod file;
 pub mod hybrid;
+pub mod integrity;
+pub mod local;
 pub mod names;
 pub mod nuke;
 pub mod store;
@@ -18,4 +20,4 @@ mod util;
 pub use error::{Error, Result};
 
 /// Current vault format version written by this engine.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;

@@ -1,0 +1,2 @@
+hello.txt was deleted from the vault folder outside FolderBunker.
+Every app must report, after unlock: Missing /hello.txt (and nothing else).

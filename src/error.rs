@@ -15,6 +15,18 @@ pub enum Error {
     /// Argon2id could not get the memory it needs (VAULT_FORMAT.md 3.4.4).
     #[error("this vault's password protection needs {0} MB of free memory and this computer couldn't spare it right now. Close some apps and try again, or unlock with your recovery key")]
     NotEnoughMemory(u64),
+    /// Format 2: the file is not the version its folder manifest lists (an older or swapped copy).
+    #[error("this file was changed outside FolderBunker: it is an older or swapped version")]
+    Changed,
+    /// Format 2: the manifests or state file do not match the vault (VAULT_FORMAT.md 6).
+    #[error("integrity check failed: {0}")]
+    Integrity(String),
+    /// Format 2: the config's MAC does not match (VAULT_FORMAT.md 6.2).
+    #[error("the vault's settings file was changed outside FolderBunker")]
+    ConfigTampered,
+    /// A re-key was interrupted and must be resumed or cancelled first (VAULT_FORMAT.md 7).
+    #[error("a re-key of this vault was interrupted; resume or cancel it first")]
+    RekeyPending,
     #[error("member not found: {0}")]
     NoSuchMember(String),
     #[error("i/o error: {0}")]

@@ -19,6 +19,7 @@
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+use crate::integrity::Integrity;
 use crate::names::{NameCipher, SUFFIX};
 use crate::util::{base32, open, random, seal, to_array};
 use crate::{Error, Result};
@@ -41,6 +42,9 @@ pub struct Tree {
     path_key: [u8; 32],
     content_key: [u8; 32],
     names: NameCipher,
+    data_dir: String,
+    integrity: Option<Integrity>,
+    journal: Option<std::path::PathBuf>,
 }
 
 fn aad_child(parent: &DirId, enc_name: &str) -> Vec<u8> {
@@ -54,7 +58,52 @@ const AAD_SELF: &[u8] = b"FolderBunker v1 own dir id";
 
 impl Tree {
     pub fn new(path_key: [u8; 32], content_key: [u8; 32], names: NameCipher) -> Self {
-        Tree { path_key, content_key, names }
+        Tree { path_key, content_key, names, data_dir: DATA_DIR.into(), integrity: None, journal: None }
+    }
+
+    /// Keep folder manifests and the state file up to date (format 2).
+    pub fn with_integrity(mut self, i: Integrity) -> Self {
+        self.integrity = Some(i);
+        self
+    }
+
+    /// Work on another data directory than `d` (used while re-keying: `d.next`, `d.old`).
+    pub fn with_data_dir(mut self, dir: &str) -> Self {
+        self.data_dir = dir.into();
+        self
+    }
+
+    /// Note each change in this computer's journal first, so a crash halfway is
+    /// repaired silently on the next unlock (VAULT_FORMAT.md 6.7).
+    pub fn with_journal(mut self, path: std::path::PathBuf) -> Self {
+        self.journal = Some(path);
+        self
+    }
+
+    /// The same tree without manifests (reading old data during a re-key).
+    pub fn without_integrity(mut self) -> Self {
+        self.integrity = None;
+        self
+    }
+
+    pub fn integrity(&self) -> Option<&Integrity> {
+        self.integrity.as_ref()
+    }
+
+    pub fn journal(&self) -> Option<&std::path::Path> {
+        self.journal.as_deref()
+    }
+
+    pub fn data_dir(&self) -> &str {
+        &self.data_dir
+    }
+
+    /// The state file that goes with this tree's data directory: `vault.fbs` for `d`, `vault.fbs.next` for `d.next`.
+    pub fn state_file(&self) -> String {
+        match self.data_dir.strip_prefix(DATA_DIR) {
+            Some(rest) if !rest.is_empty() => format!("{}{rest}", crate::integrity::STATE_FILE),
+            _ => crate::integrity::STATE_FILE.to_string(),
+        }
     }
 
     pub fn names(&self) -> &NameCipher {
@@ -70,7 +119,7 @@ impl Tree {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.path_key).expect("any key length");
         mac.update(id);
         let h = base32(&mac.finalize().into_bytes()[..20]);
-        format!("{DATA_DIR}/{}/{}", &h[..2], &h[2..])
+        format!("{}/{}/{}", self.data_dir, &h[..2], &h[2..])
     }
 
     /// New random folder id.
@@ -108,18 +157,21 @@ impl Tree {
     }
 }
 
-/// Helpers that work on a real folder on disk (used by the CLI and the tests;
-/// the Windows live folder uses the `Tree` methods directly).
+/// Helpers that work on a real folder on disk (used by the apps, the CLI and the tests).
 pub mod disk {
     use std::fs;
+    use std::io::Read;
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::integrity::{self, Entry};
+    use crate::local::Journaled;
 
     pub fn init_root(root: &Path, t: &Tree) -> Result<()> {
         let p = root.join(t.storage_path(&ROOT_DIR_ID));
         fs::create_dir_all(&p)?;
         fs::write(p.join(SELF_ID_FILE), t.seal_self_id(&ROOT_DIR_ID))?;
+        integrity::create_empty(root, t, &ROOT_DIR_ID, None)?;
         Ok(())
     }
 
@@ -154,18 +206,24 @@ pub mod disk {
         if entry.exists() {
             return Err(Error::Invalid(format!("already exists: {name}")));
         }
+        let j = Journaled::start(t, &[*parent])?;
         let id = Tree::new_dir_id();
         // Storage first, then the entry: a crash leaves an unused directory, never a dangling entry.
         let s = storage(root, t, &id);
         fs::create_dir_all(&s)?;
         fs::write(s.join(SELF_ID_FILE), t.seal_self_id(&id))?;
+        let fp = integrity::create_empty(root, t, &id, Some(*parent))?;
         fs::create_dir(&entry)?;
         fs::write(entry.join(DIR_ID_FILE), t.seal_child_id(parent, &enc, &id))?;
+        integrity::update(root, t, parent, |m| {
+            m.entries.insert(enc.clone(), Entry { kind: EntryKind::Folder, fingerprint: fp, child: Some(id) });
+        })?;
+        j.done()?;
         Ok(id)
     }
 
-    /// List a folder: (plain name, kind, encrypted on-disk name), folders first, then by name.
-    pub fn list(root: &Path, t: &Tree, id: &DirId) -> Result<Vec<(String, EntryKind, String)>> {
+    /// Every entry on disk, unfiltered: (plain name, kind, encrypted name).
+    pub fn list_raw(root: &Path, t: &Tree, id: &DirId) -> Result<Vec<(String, EntryKind, String)>> {
         let mut out = vec![];
         for e in fs::read_dir(storage(root, t, id))? {
             let e = e?;
@@ -176,6 +234,19 @@ pub mod disk {
             let name = t.names().decrypt(id, &enc)?;
             let kind = if e.file_type()?.is_dir() { EntryKind::Folder } else { EntryKind::File };
             out.push((name, kind, enc));
+        }
+        Ok(out)
+    }
+
+    /// List a folder: (plain name, kind, encrypted on-disk name), folders first, then by name.
+    /// In a format 2 vault, entries its manifest does not list (added or put back outside
+    /// FolderBunker and not accepted) are left out (VAULT_FORMAT.md 6.9).
+    pub fn list(root: &Path, t: &Tree, id: &DirId) -> Result<Vec<(String, EntryKind, String)>> {
+        let mut out = list_raw(root, t, id)?;
+        if t.integrity().is_some() {
+            if let Ok(m) = integrity::load_manifest(root, t, id) {
+                out.retain(|(_, _, enc)| m.entries.contains_key(enc));
+            }
         }
         out.sort_by(|a, b| {
             (b.1 == EntryKind::Folder)
@@ -232,41 +303,110 @@ pub mod disk {
         let dir = storage(root, t, parent);
         let tmp = dir.join(format!("{enc}.tmp"));
         let out = std::io::BufWriter::new(fs::File::create(&tmp)?);
-        if let Err(e) = crate::file::encrypt_stream(t.content_key(), std::io::BufReader::new(input), out) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        let header = match crate::file::encrypt_stream(t.content_key(), std::io::BufReader::new(input), out) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let j = Journaled::start(t, &[*parent])?;
+        let mut removed = None;
         if replace {
             if let Some((existing, EntryKind::File)) = find_ignore_case(root, t, parent, name)? {
                 let old = t.names().encrypt(parent, &existing)?;
                 if old != enc {
-                    fs::remove_file(dir.join(old))?;
+                    fs::remove_file(dir.join(&old))?;
+                    removed = Some(old);
                 }
             }
         }
-        fs::rename(&tmp, dir.join(enc))?;
-        Ok(())
+        fs::rename(&tmp, dir.join(&enc))?;
+        integrity::update(root, t, parent, |m| {
+            if let Some(old) = &removed {
+                m.entries.remove(old);
+            }
+            let fp = integrity::header_fingerprint(&header);
+            m.entries.insert(enc.clone(), Entry { kind: EntryKind::File, fingerprint: fp, child: None });
+        })?;
+        j.done()
     }
 
-    /// Decrypt file `name` in `parent` into `out`.
+    /// Decrypt file `name` in `parent` into `out`. In a format 2 vault the file must be
+    /// the version its folder manifest lists; an older or swapped copy gives `Error::Changed`.
     pub fn read_file(root: &Path, t: &Tree, parent: &DirId, name: &str, out: impl std::io::Write) -> Result<()> {
+        read_file_inner(root, t, parent, name, out, true)
+    }
+
+    /// Like `read_file`, without the manifest check: "Open the older version anyway".
+    pub fn read_file_unchecked(root: &Path, t: &Tree, parent: &DirId, name: &str, out: impl std::io::Write) -> Result<()> {
+        read_file_inner(root, t, parent, name, out, false)
+    }
+
+    fn read_file_inner(root: &Path, t: &Tree, parent: &DirId, name: &str, out: impl std::io::Write, checked: bool) -> Result<()> {
         let enc = t.names().encrypt(parent, name)?;
-        let input = std::io::BufReader::new(fs::File::open(storage(root, t, parent).join(enc))?);
-        crate::file::decrypt_stream(t.content_key(), input, out)
+        let mut input = std::io::BufReader::new(fs::File::open(storage(root, t, parent).join(&enc))?);
+        let mut header = [0u8; crate::file::HEADER_LEN];
+        input.read_exact(&mut header).map_err(|_| Error::Invalid("file too short".into()))?;
+        if checked && t.integrity().is_some() {
+            let m = integrity::load_manifest(root, t, parent)?;
+            match m.entries.get(&enc) {
+                Some(e) if e.kind == EntryKind::File && e.fingerprint == integrity::header_fingerprint(&header) => {}
+                _ => return Err(Error::Changed),
+            }
+        }
+        crate::file::decrypt_stream(t.content_key(), (&header[..]).chain(input), out)
+    }
+
+    /// "Open the older version anyway": make the file's current version the one its folder
+    /// manifest lists (VAULT_FORMAT.md 6.9). No-op in a format 1 vault.
+    pub fn accept_file_version(root: &Path, t: &Tree, parent: &DirId, name: &str) -> Result<()> {
+        if t.integrity().is_none() {
+            return Ok(());
+        }
+        let enc = t.names().encrypt(parent, name)?;
+        let fp = integrity::file_fingerprint(&storage(root, t, parent).join(&enc))?;
+        integrity::update(root, t, parent, |m| {
+            m.entries.insert(enc.clone(), Entry { kind: EntryKind::File, fingerprint: fp, child: None });
+        })
+    }
+
+    /// Is this file the version its folder manifest lists? Always true in a format 1 vault.
+    pub fn file_matches_manifest(root: &Path, t: &Tree, parent: &DirId, enc: &str) -> Result<bool> {
+        if t.integrity().is_none() {
+            return Ok(true);
+        }
+        let m = integrity::load_manifest(root, t, parent)?;
+        let fp = integrity::file_fingerprint(&storage(root, t, parent).join(enc))?;
+        Ok(m.entries.get(enc).is_some_and(|e| e.fingerprint == fp))
     }
 
     /// Delete a file or a whole folder (with everything inside it).
     pub fn remove(root: &Path, t: &Tree, parent: &DirId, name: &str) -> Result<()> {
         let enc = t.names().encrypt(parent, name)?;
-        let entry = storage(root, t, parent).join(&enc);
+        let j = Journaled::start(t, &[*parent])?;
+        remove_entry(root, t, parent, &enc)?;
+        integrity::update(root, t, parent, |m| {
+            m.entries.remove(&enc);
+        })?;
+        j.done()
+    }
+
+    fn remove_entry(root: &Path, t: &Tree, parent: &DirId, enc: &str) -> Result<()> {
+        let entry = storage(root, t, parent).join(enc);
         if entry.is_dir() {
-            let id = t.open_child_id(parent, &enc, &fs::read(entry.join(DIR_ID_FILE))?)?;
-            for (child, _, _) in list(root, t, &id)? {
-                remove(root, t, &id, &child)?;
+            let id = t.open_child_id(parent, enc, &fs::read(entry.join(DIR_ID_FILE))?)?;
+            let s = storage(root, t, &id);
+            if s.is_dir() {
+                for (_, _, child) in list_raw(root, t, &id)? {
+                    remove_entry(root, t, &id, &child)?;
+                }
             }
             // Entry first: if we crash after this, only an unreachable storage directory is left.
             fs::remove_dir_all(&entry)?;
-            fs::remove_dir_all(storage(root, t, &id))?;
+            if s.is_dir() {
+                fs::remove_dir_all(&s)?;
+            }
         } else {
             fs::remove_file(entry)?;
         }
@@ -293,13 +433,34 @@ pub mod disk {
             if *to == id || is_inside(root, t, to, &id)? {
                 return Err(Error::Invalid("cannot move a folder into itself".into()));
             }
+            let j = Journaled::start(t, &[*from, *to, id])?;
             fs::create_dir(&new)?;
             fs::write(new.join(DIR_ID_FILE), t.seal_child_id(to, &new_enc, &id))?;
             fs::remove_dir_all(&old)?;
+            integrity::move_folder(root, t, from, &old_enc, to, &new_enc, &id)?;
+            j.done()
         } else {
+            let j = Journaled::start(t, &[*from, *to])?;
             fs::rename(&old, &new)?;
+            if t.integrity().is_some() {
+                let fp = integrity::file_fingerprint(&new)?;
+                let entry = Entry { kind: EntryKind::File, fingerprint: fp, child: None };
+                if from == to {
+                    integrity::update(root, t, from, |m| {
+                        m.entries.remove(&old_enc);
+                        m.entries.insert(new_enc.clone(), entry);
+                    })?;
+                } else {
+                    integrity::update(root, t, from, |m| {
+                        m.entries.remove(&old_enc);
+                    })?;
+                    integrity::update(root, t, to, |m| {
+                        m.entries.insert(new_enc.clone(), entry);
+                    })?;
+                }
+            }
+            j.done()
         }
-        Ok(())
     }
 
     /// Is folder `id` somewhere inside folder `ancestor`?

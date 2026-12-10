@@ -1,0 +1,2 @@
+hello.txt was deleted in FolderBunker, then its old encrypted copy was put back.
+Every app must report, after unlock: Unexpected /hello.txt (and nothing else), and must not list it until the change is accepted.

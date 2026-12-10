@@ -1,14 +1,19 @@
-# FolderBunker Vault Format, version 1
+# FolderBunker Vault Format, version 2
 
-Status: version 1, shared by the Mac and Windows apps (Mac app adopted it 2026-12-07 and opens the
-test vaults). From here on, any byte-level change needs a new format version. The test vaults in `tests/vectors/` are the
-reference: every FolderBunker app must open them.
+Status: version 2 (2026-12-10), written by this engine for the Mac and Windows apps. Version 2 keeps every
+byte of version 1 (sections 1 to 5A) and adds whole-vault integrity (section 6), resumable re-keying
+(section 7) and an in-place upgrade from version 1 (section 8). Any further byte-level change needs a new
+format version. The test vaults in `tests/vectors/` are the reference: every FolderBunker app must open
+them and report exactly what their `expected.txt` says.
 
 ## 1. Folder layout
 
 1.1 A vault is a folder containing:
 - `vault.fbk.json`: the vault config (section 2).
 - `d/`: one storage directory per folder of the vault, at `d/<2 chars>/<30 chars>/` (section 4A).
+- `vault.fbs`: the sealed state file (format 2, section 6.5).
+- Only while something is in progress: `vault.fbk.json.next`, `d.next/`, `d.old/`, `vault.fbs.next`,
+  `rekey.lock` (section 7), and `vault.fbk.json.v1` (a copy kept by the upgrade, section 8).
 
 1.2 Nothing inside the vault reveals file names, folder names, the folder structure or contents.
 File sizes are visible (to within 16 bytes per 64 KiB).
@@ -25,7 +30,7 @@ for a later version; MVP apps write `"members": []` and must still read vaults t
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "vault_id": "<16 bytes b64url>",
   "key_epoch": 1,
   "password": { "kdf": "argon2id", "m_kib": 1048576, "t": 2, "p": 4,
@@ -33,11 +38,16 @@ for a later version; MVP apps write `"members": []` and must still read vaults t
   "recovery": { "public": { "x25519": "<32>", "mlkem1024": "<1568>" },
                 "wrap": { "eph_x25519": "<32>", "mlkem_ct": "<1568>", "sealed": "<nonce12|ct32|tag16>" } },
   "members": [ { "id": "<FolderBunker ID>", "name": "Alice",
-                 "public": { ... }, "wrap": { ... } } ]
+                 "public": { ... }, "wrap": { ... } } ],
+  "prev": "<nonce12|ct32|tag16>",
+  "mac": "<32 bytes>"
 }
 ```
 
 2.2 An app must refuse to open a vault whose `format` is higher than it supports and ask the user to update.
+
+2.3 Format 2 adds `mac` (always, section 6.2) and `prev` (only while a re-key finishes, section 7.3).
+A format 1 config has neither.
 
 ## 3. Keys
 
@@ -99,7 +109,7 @@ shown as `FB-` plus groups of 4 separated by `-`. Case, spaces and dashes are ig
 3.9 Removing a member: new master key, `key_epoch` + 1, re-wrap for recovery, remaining members and
 (if the password is supplied) the password; then every file is re-encrypted with the new content key.
 
-3.10 Re-keying on disk (any change of master key, e.g. a new `key_epoch`). Every file and `.fbid`
+3.10 Re-keying on disk (any change of master key, e.g. a new `key_epoch`; format 2 adds section 7). Every file and `.fbid`
 must be re-encrypted, so the work is staged and finished in one atomic step:
 
 1. Write the fully re-encrypted tree into `d.next/` (same layout as `d/`, new keys).
@@ -107,7 +117,7 @@ must be re-encrypted, so the work is staged and finished in one atomic step:
 3. Commit: atomically rename `vault.fbk.json.next` over `vault.fbk.json`. This rename is the only commit point.
 4. Rename `d/` to `d.old/`, rename `d.next/` to `d/`, then delete `d.old/`.
 
-3.11 On every unlock, before anything else, an app repairs an interrupted re-key:
+3.11 On every unlock, before anything else, an app repairs an interrupted re-key (format 2 changes the first and last rule, section 7.4):
 - `vault.fbk.json.next` exists: the commit never happened. Roll back: delete `vault.fbk.json.next` and `d.next/`.
 - no `vault.fbk.json.next`, but `d.next/` exists: the commit happened. Finish step 4.
 - only `d.old/` left over: delete it.
@@ -230,12 +240,126 @@ history (iCloud, OneDrive, Google Drive, Dropbox), Time Machine, File History an
 encrypted copies, which their password or recovery key could still open. A single file nuked from a vault that stays in
 use keeps the same master key, so an old copy of that file kept by a backup stays readable to anyone with the password.
 
-## 6. Open items before release
+## 6. Whole-vault integrity (format 2)
 
-6.1 Done (2026-12-07): the Mac app opens `v1-basic` (made by the Rust engine) and the Rust engine opens `v1-mac` (made by the Mac app), by password and by recovery key. Next: a test vault for an interrupted re-key (3.11).
+6.1 Goal: someone who can write to the vault folder but holds no key (a shared or compromised cloud
+folder) cannot delete, swap, roll back or put back files or folders, or change the config, without the
+app noticing. Sections 1 to 5 already stop them from reading or altering any single item.
 
-6.2 Long names (later version): proposed hashed file name plus a small side file with the full encrypted name.
+6.2 Config MAC. Key = HKDF-SHA-256(master key, info `FolderBunker v2 config mac key`, 32 bytes).
+`mac` = HMAC-SHA-256(key, ASCII `FolderBunker v2 config` || one zero byte || C), where C is the config
+without its `mac` field as canonical JSON (RFC 8785: object keys sorted by UTF-16 code units, no
+whitespace, shortest escapes). An app checks it right after unwrapping the master key, before it shows
+any file or wraps any key, and refuses the vault ("settings file changed") if it is missing or wrong. A
+config is re-MACed every time it is written.
 
-6.3 Config integrity: a MAC over the config, so nobody with write access to the folder can silently drop a member slot.
+6.3 Downgrade. A config that says `"format": 1` next to a `vault.fbs`, or for a vault this computer has
+seen as format 2 (6.10), is treated as a failed MAC.
 
-6.4 Team sharing (after the MVP): who re-encrypts on member removal, and how other devices notice the new epoch.
+6.4 Folder manifest `dir.fbm`, one in every storage directory. Plain form, all integers big-endian:
+
+| Bytes | Content |
+| --- | --- |
+| 4 | magic `FBM2` |
+| 1 | version, 1 |
+| 16 | this folder's id |
+| 1 + 16 | 1 and the parent folder's id, or 0 and 16 zero bytes for the top folder |
+| 4 | number of entries |
+| per entry | kind (1 file, 2 folder), name length (2), the entry's on-disk name `<enc>.fbn` (UTF-8), fingerprint (32), and for a folder its folder id (16) |
+
+Entries are sorted by on-disk name, bytewise, with no duplicates; any other encoding is refused. A file's
+fingerprint is SHA-256 of its 76-byte header (5.1); every save makes a new random header, so it names one
+exact version, and the GCM tags already bind the body to the header. A folder's fingerprint is the digest
+of its own manifest. Digest = SHA-256 of the plain form.
+
+On disk: AES-256-GCM(manifest key, random nonce, plain form, AAD = ASCII `FolderBunker v2 manifest ` ||
+folder id), stored as nonce || ciphertext || tag. Manifest key = HKDF-SHA-256(master key, info
+`FolderBunker v2 manifest key`, 32 bytes). Sealing hides which folder sits inside which; the AAD stops a
+manifest being moved to another folder.
+
+6.5 State file `vault.fbs`. Plain form: magic `FBS2`, version 1, vault id length (2) and vault id (ASCII),
+key epoch (4), change counter (8), digest of the top folder's manifest (32). Sealed like a manifest with
+AAD = ASCII `FolderBunker v2 state ` || vault id. The epoch must match the config's. Because each manifest
+holds its sub-folders' digests, this one digest covers the whole tree.
+
+6.6 Every change (write, make folder, rename, move, delete, nuke): change the files (as in sections 4A and
+5), then rewrite the folder's manifest, then each parent's up to the top, then `vault.fbs` with the counter
+plus one. Each by temporary file and rename. A folder move rewrites the moved folder's manifest too (its
+parent changes).
+
+6.7 Journal. Before each change an app notes the affected folder ids in a journal on the computer, outside
+the vault, and clears them after the state file is written. On the next unlock it rebuilds the manifests
+of the journaled folders from disk (keeping the sub-folder digests they list) before checking, so the
+app's own crashes are repaired silently.
+
+6.8 Check at unlock: open `vault.fbs` and every manifest, compare each manifest's digest with its parent's
+entry (and the top one with `vault.fbs`), check each manifest's parent id, check each sub-folder's
+`dir.fbid` against the folder id listed, and compare every storage directory's `.fbn` entries with its
+manifest. Report: missing (listed, not on disk), unexpected (on disk, not listed), changed (a folder whose
+digest, id or kind does not match), manifest damaged, state damaged. This reads listings and small files
+only. A file's fingerprint is checked whenever the file is opened; a mismatch is reported as "older or
+swapped version" and the file is not opened without the person's consent.
+
+6.9 Choices. Accept (re-sign the vault as it is on disk now: rebuild every manifest from disk, reading
+each header, and write a new state with a counter above any seen); keep out (unexpected entries stay
+hidden from listings, missing ones stay reported); for one file, open the older version anyway (its
+current header becomes the listed version). Nothing is deleted by any check or choice.
+
+6.10 Local copy of the config. Each computer keeps the last config that passed its MAC, and the folder it
+was in, and can put it back if the vault's config is deleted or damaged (the damaged file is kept as
+`vault.fbk.json.damaged`).
+
+6.11 Rollback. Each computer remembers the highest change counter it has seen for each vault id. An
+unlock that finds a lower counter reports that the vault is older (a restored backup, or sync behind).
+
+## 7. Re-key (format 2)
+
+7.1 A re-key makes a new random master key, key epoch + 1, the password slot (optionally with a new
+password), the recovery slot (for a new recovery key, or re-wrapped for the existing recovery public key)
+and member slots (minus a member being removed). It needs the password, and a clean check (6.8). A
+format 1 vault is upgraded first (section 8), because its recovery public key is not covered by a MAC.
+
+7.2 Order: write `rekey.lock` (other apps open the vault read-only while it exists), write
+`vault.fbk.json.next`, copy every folder (same folder ids) and file into `d.next/` under the new keys,
+build its manifests and `vault.fbs.next`, then commit by renaming `vault.fbk.json.next` over
+`vault.fbk.json` (3.10).
+
+7.3 `prev` in the new config = AES-256-GCM(HKDF-SHA-256(new master key, info `FolderBunker v2 previous
+key`, 32 bytes), random nonce, old master key, AAD = slot AAD (3.3) with kind `previous` and the new
+epoch). It lets the re-key be resumed and finished with the new credentials alone, and is removed when
+the old data is gone.
+
+7.4 Interrupted re-key. If `vault.fbk.json.next` exists with format 2 and `prev`, it is not rolled back:
+the app offers to resume (with the new password or new recovery key) or cancel (delete `.next` files,
+`d.next/`, `rekey.lock`). Resuming keeps every file in `d.next/` that is complete (its length matches and
+its header opens with the new keys); files are renamed into place only when complete. After the commit,
+`d.next/` and `vault.fbs.next` are swapped in as in 3.11, but `d.old/` is kept while the config has `prev`.
+
+7.5 Finish: with the old key from `prev`, compare `d.old/` with the new tree. Anything not carried over
+(for example a file another computer synced in during the re-key) is re-encrypted into the new vault
+(as "name (recovered)" if the name is taken). Then delete `d.old/`, rewrite the config without `prev`,
+and remove `rekey.lock`.
+
+## 8. Upgrade from format 1
+
+8.1 Nothing in sections 1 to 5A changes, so no file is re-encrypted, renamed or moved.
+
+8.2 Before upgrading, the app opens every name, folder id and file header (not the file contents) and
+refuses to upgrade if anything fails, so a damaged vault is never sealed as if it were whole.
+
+8.3 Then: copy the config to `vault.fbk.json.v1` (and to the computer, 6.10), write every `dir.fbm` and
+`vault.fbs`, and commit by writing the config with `"format": 2` and its MAC. A crash before the commit
+leaves a format 1 vault with extra files that format 1 apps ignore (4A.3).
+
+8.4 Going back: delete `vault.fbs`, write the config as format 1 (without `mac` or `prev`), then delete the
+manifests. Allowed only when no re-key is in progress.
+
+## 9. Open items
+
+9.1 Done (2026-12-07): the Mac app opens `v1-basic` (made by the Rust engine) and the Rust engine opens `v1-mac` (made by the Mac app), by password and by recovery key.
+
+9.2 Done (2026-12-10): format 2 vectors `v2-basic`, `v2-rekey-interrupted` and `v2-tampered/*`.
+
+9.3 Long names (later version): proposed hashed file name plus a small side file with the full encrypted name.
+
+9.4 Team sharing (after the MVP): how other devices notice a new epoch while they are unlocked.

@@ -19,3 +19,45 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Unit tests and cross-platform test vectors
         run: cargo test --release --locked
+
+  ffi:
+    # The C interface the Mac app links: build it and run the C smoke test.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the static library
+        working-directory: ffi
+        run: cargo build --release
+      - name: C smoke test
+        working-directory: ffi
+        run: |
+          T=$(mktemp -d)
+          if [ "$(uname)" = "Darwin" ]; then LIBS="-framework Security"; else LIBS="-lpthread -ldl -lm"; fi
+          cc -Iinclude tests/smoke.c target/release/libfolderbunker_ffi.a $LIBS -o "$T/smoke"
+          "$T/smoke" "$T/vault" "$T/local"
+
+  fuzz:
+    # A short run of every fuzz target on each change (see fuzz/README.md for long runs).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Fuzz each target for 60 seconds
+        working-directory: fuzz
+        run: |
+          for t in $(cargo fuzz list); do
+            echo "::group::$t"
+            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts

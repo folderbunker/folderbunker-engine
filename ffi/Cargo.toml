@@ -1,0 +1,21 @@
+[package]
+name = "folderbunker-ffi"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "C interface to the FolderBunker engine, for the Mac app (Swift) and other native apps"
+publish = false
+
+[lib]
+name = "folderbunker_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+folderbunker-core = { path = ".." }
+serde_json = "1"
+zeroize = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"

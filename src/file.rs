@@ -133,8 +133,8 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// Encrypt a whole stream.
-pub fn encrypt_stream(content_key: &[u8; 32], mut input: impl Read, mut out: impl Write) -> Result<()> {
+/// Encrypt a whole stream. Returns the file's 76-byte header (its fingerprint in the folder manifest).
+pub fn encrypt_stream(content_key: &[u8; 32], mut input: impl Read, mut out: impl Write) -> Result<[u8; HEADER_LEN]> {
     let fc = FileCipher::new(content_key);
     out.write_all(fc.header())?;
     let mut cur = Zeroizing::new(vec![0u8; CHUNK_LEN]);
@@ -159,7 +159,7 @@ pub fn encrypt_stream(content_key: &[u8; 32], mut input: impl Read, mut out: imp
         cur_len = next_len;
     }
     out.flush()?;
-    Ok(())
+    Ok(*fc.header())
 }
 
 /// Decrypt a whole stream. Fails if anything was changed, reordered or cut off.

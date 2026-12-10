@@ -70,7 +70,7 @@ pub fn shred_file(path: &Path) -> Result<()> {
         p.set_readonly(false);
         fs::set_permissions(path, p)?;
     }
-    let mut f = overwrite(path, meta.len())?;
+    let f = overwrite(path, meta.len())?;
     if meta.len() > 0 {
         // Cut to zero length so the blocks are handed back to the disk.
         f.set_len(0)?;
@@ -186,16 +186,21 @@ pub fn shred_dir(dir: &Path) -> Result<()> {
 pub fn nuke_entry(root: &Path, t: &Tree, parent: &DirId, name: &str) -> Result<()> {
     let enc = t.names().encrypt(parent, name)?;
     let entry = disk::storage(root, t, parent).join(&enc);
+    let j = crate::local::Journaled::start(t, &[*parent])?;
     if entry.is_dir() {
         let id = t.open_child_id(parent, &enc, &fs::read(entry.join(DIR_ID_FILE))?)?;
         shred_dir(&entry)?;
         nuke_folder_contents(root, t, &id)?;
-        Ok(())
     } else if entry.is_file() {
-        shred_file(&entry)
+        shred_file(&entry)?;
     } else {
-        Err(Error::Invalid(format!("not found: {name}")))
+        return Err(Error::Invalid(format!("not found: {name}")));
     }
+    // Format 2: drop it from the folder manifest, so the vault stays consistent.
+    crate::integrity::update(root, t, parent, |m| {
+        m.entries.remove(&enc);
+    })?;
+    j.done()
 }
 
 fn nuke_folder_contents(root: &Path, t: &Tree, id: &DirId) -> Result<()> {
@@ -231,7 +236,13 @@ pub fn nuke_vault(root: &Path) -> Result<()> {
         return Err(Error::Invalid("this folder is not a FolderBunker vault".into()));
     }
     // Every file that holds a copy of the master key, wrapped.
-    for name in [CONFIG_FILE.to_string(), format!("{CONFIG_FILE}.next"), format!("{CONFIG_FILE}.tmp")] {
+    for name in [
+        CONFIG_FILE.to_string(),
+        format!("{CONFIG_FILE}.next"),
+        format!("{CONFIG_FILE}.tmp"),
+        format!("{CONFIG_FILE}.v1"),
+        format!("{CONFIG_FILE}.damaged"),
+    ] {
         let p = root.join(name);
         if p.is_file() {
             shred_file(&p)?;
@@ -247,7 +258,9 @@ pub fn nuke_vault(root: &Path) -> Result<()> {
     for e in fs::read_dir(root)? {
         let p = e?.path();
         let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if p.is_file() && (n == ".ds_store" || n == "desktop.ini" || n.starts_with("vault.fbk.json")) {
+        if p.is_file()
+            && (n == ".ds_store" || n == "desktop.ini" || n.starts_with("vault.fbk.json") || n.starts_with("vault.fbs") || n == "rekey.lock")
+        {
             shred_file(&p)?;
         }
     }

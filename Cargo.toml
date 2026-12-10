@@ -1,11 +1,12 @@
 [package]
 name = "folderbunker-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "FolderBunker encryption engine: vault format, hybrid X25519 + ML-KEM-1024 key wrapping, encrypted names and files"
 repository = "https://github.com/alpernesew-droid/folderbunker-engine"
 readme = "README.md"
+exclude = ["ffi/target", "fuzz/target"]
 
 [dependencies]
 aes-gcm = "0.10"

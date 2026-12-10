@@ -1,0 +1,118 @@
+/* FolderBunker engine: C interface (folderbunker-ffi). GPL-3.0-or-later.
+ *
+ * Every function returns an FbStatus (0 = OK). On failure, *err (if err is not NULL) gets a
+ * message; free it with fb_string_free. Strings are UTF-8 and NUL-terminated. Paths inside a
+ * vault use "/" ("" = the top folder). Free returned strings with fb_string_free, byte buffers
+ * with fb_bytes_free, vault handles with fb_vault_free. Handles are thread-safe.
+ * local_dir (may be NULL) is this computer's folder for per-vault state (rollback counter,
+ * config backup, change journal), for example ~/Library/Application Support/FolderBunker/vaults.
+ */
+#ifndef FOLDERBUNKER_H
+#define FOLDERBUNKER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    FB_OK = 0,
+    FB_BAD_CREDENTIALS = 1,
+    FB_TAMPERED = 2,
+    FB_UNSUPPORTED_VERSION = 3,
+    FB_INVALID = 4,
+    FB_NOT_ENOUGH_MEMORY = 5, /* *err holds the megabytes needed */
+    FB_IO = 6,
+    FB_CHANGED = 7,           /* format 2: an older or swapped version of the file */
+    FB_INTEGRITY = 8,
+    FB_CONFIG_TAMPERED = 9,
+    FB_REKEY_PENDING = 10,
+    FB_NOT_FOUND = 11,
+    FB_ALREADY_EXISTS = 12,
+    FB_NO_SUCH_MEMBER = 13,
+    FB_INTERNAL = 99
+} FbStatus;
+
+typedef struct FbVault FbVault;
+
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+} FbBytes;
+
+typedef void (*FbProgress)(void *ctx, uint64_t done, uint64_t total);
+
+void fb_string_free(char *s);
+void fb_bytes_free(FbBytes b);
+void fb_vault_free(FbVault *v);
+uint32_t fb_format_version(void);
+
+/* Create and unlock */
+FbStatus fb_create(const char *dir, const char *password, uint32_t m_kib, uint32_t t, uint32_t p,
+                   const char *local_dir, FbVault **vault_out, char **recovery_key_out, char **err);
+FbStatus fb_unlock_password(const char *dir, const char *password, const char *local_dir,
+                            FbVault **vault_out, char **err);
+FbStatus fb_unlock_recovery_key(const char *dir, const char *recovery_key, const char *local_dir,
+                                FbVault **vault_out, char **err);
+FbStatus fb_unlock_member(const char *dir, const uint8_t *seed32, const char *local_dir,
+                          FbVault **vault_out, char **err);
+FbStatus fb_unlock_master_key(const char *dir, const uint8_t *key32, const char *local_dir,
+                              FbVault **vault_out, char **err);
+FbStatus fb_master_key(const FbVault *v, uint8_t *out32, char **err);
+int32_t fb_is_vault(const char *dir);
+/* {"format","vault_id","key_epoch","m_kib","t","p","members":[{"id","name"}]} */
+FbStatus fb_info(const FbVault *v, char **json_out, char **err);
+FbStatus fb_password_cost_at(const char *dir, uint32_t *m_kib, uint32_t *t, uint32_t *p);
+int32_t fb_has_member_at(const char *dir, const char *id);
+
+/* Integrity (format 2). JSON: {"clean","counter","rolled_back_from","repaired",
+   "issues":[{"kind":"missing|unexpected|changed|manifest_damaged|state_damaged","path","is_folder"}]} */
+FbStatus fb_check(const FbVault *v, char **json_out, char **err);
+FbStatus fb_accept_changes(const FbVault *v, char **json_out, char **err);
+FbStatus fb_accept_file(const FbVault *v, const char *path, char **err);
+FbStatus fb_restore_config(const char *dir, const char *local_dir, int32_t *restored_out, char **err);
+FbStatus fb_upgrade(const FbVault *v, char **err);
+FbStatus fb_downgrade(const FbVault *v, char **err);
+
+/* Files and folders. List JSON: [{"name","dir","size","modified"}]; stat JSON: {"dir","size","modified"}. */
+FbStatus fb_read(const FbVault *v, const char *path, int32_t unchecked, FbBytes *bytes_out, char **err);
+FbStatus fb_write(const FbVault *v, const char *path, const uint8_t *data, size_t len, char **err);
+FbStatus fb_mkdir(const FbVault *v, const char *path, char **err);
+FbStatus fb_list(const FbVault *v, const char *path, char **json_out, char **err);
+FbStatus fb_stat(const FbVault *v, const char *path, char **json_out, char **err);
+FbStatus fb_remove(const FbVault *v, const char *path, char **err);
+FbStatus fb_move(const FbVault *v, const char *from, const char *to, char **err);
+FbStatus fb_nuke(const FbVault *v, const char *path, char **err);
+FbStatus fb_nuke_vault(const char *dir, char **err);
+FbStatus fb_shred_file(const char *path, char **err);
+FbStatus fb_shred_dir(const char *path, char **err);
+
+/* Password, recovery key, members */
+FbStatus fb_change_password(const FbVault *v, const char *new_password, uint32_t m_kib, uint32_t t,
+                            uint32_t p, char **err);
+FbStatus fb_set_password_cost(const FbVault *v, const char *password, uint32_t m_kib, uint32_t t,
+                              uint32_t p, char **err);
+FbStatus fb_check_password(const FbVault *v, const char *password, char **err);
+FbStatus fb_reset_recovery_key(const FbVault *v, char **key_out, char **err);
+FbStatus fb_add_member(const FbVault *v, const char *name, const char *x25519_b64,
+                       const char *mlkem1024_b64, char **id_out, char **err);
+
+/* Re-key (format 2). Step 1 makes the new keys; show *recovery_key_out (if not NULL), then step 2. */
+FbStatus fb_rekey_prepare(const FbVault *v, const char *password, const char *new_password,
+                          uint32_t m_kib, uint32_t t, uint32_t p, int32_t new_recovery,
+                          const char *drop_member_id, FbVault **new_vault_out,
+                          char **recovery_key_out, char **err);
+/* Consumes new_vault. On success v holds the re-keyed vault. */
+FbStatus fb_rekey_run(const FbVault *v, FbVault *new_vault, FbProgress progress, void *ctx, char **err);
+int32_t fb_rekey_pending(const char *dir);
+FbStatus fb_rekey_resume(const char *dir, const char *password, const char *recovery_key,
+                         const char *local_dir, FbProgress progress, void *ctx, FbVault **vault_out,
+                         char **err);
+FbStatus fb_rekey_cancel(const char *dir, char **err);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

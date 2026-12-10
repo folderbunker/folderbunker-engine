@@ -1,0 +1,824 @@
+//! C interface to the FolderBunker engine (`include/folderbunker.h`).
+//!
+//! The Mac app links this as a static library, so it runs exactly the same vault code as
+//! Windows. Keys stay in Rust memory (wiped on drop); Swift only holds an opaque handle.
+//!
+//! Conventions:
+//! * Every function returns an `FbStatus` (0 = OK). On failure, `*err` (if not null) gets a
+//!   message to free with `fb_string_free`.
+//! * Strings are UTF-8, NUL-terminated. Paths inside the vault use `/`; "" is the top folder.
+//! * Strings and byte buffers returned to the caller are freed with `fb_string_free` / `fb_bytes_free`.
+//! * Handles are thread-safe (one lock per vault) and freed with `fb_vault_free`.
+//! * Panics never cross the boundary: they become `FB_INTERNAL`.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use folderbunker_core::hybrid::{Identity, PublicIdentity};
+use folderbunker_core::integrity::IssueKind;
+use folderbunker_core::local::LocalState;
+use folderbunker_core::store::{self, Progress};
+use folderbunker_core::tree::{disk, DirId, EntryKind, Tree, ROOT_DIR_ID};
+use folderbunker_core::vault::{KdfCost, Vault};
+use folderbunker_core::{nuke, Error};
+use zeroize::Zeroizing;
+
+/// Result codes (also in `folderbunker.h`).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbStatus {
+    Ok = 0,
+    BadCredentials = 1,
+    Tampered = 2,
+    UnsupportedVersion = 3,
+    Invalid = 4,
+    NotEnoughMemory = 5,
+    Io = 6,
+    Changed = 7,
+    Integrity = 8,
+    ConfigTampered = 9,
+    RekeyPending = 10,
+    NotFound = 11,
+    AlreadyExists = 12,
+    NoSuchMember = 13,
+    Internal = 99,
+}
+
+/// An unlocked vault.
+pub struct FbVault {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    dir: PathBuf,
+    vault: Vault,
+    tree: Tree,
+    local: Option<LocalState>,
+}
+
+impl Inner {
+    fn new(dir: PathBuf, vault: Vault, local: Option<LocalState>) -> Self {
+        let tree = store::tree_for(&vault, local.as_ref());
+        Inner { dir, vault, tree, local }
+    }
+    fn reset_tree(&mut self) {
+        self.tree = store::tree_for(&self.vault, self.local.as_ref());
+    }
+}
+
+/// A plain error carrying its status.
+struct Fail(FbStatus, String);
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Self {
+        let code = match &e {
+            Error::BadCredentials => FbStatus::BadCredentials,
+            Error::Tampered => FbStatus::Tampered,
+            Error::UnsupportedVersion(_) => FbStatus::UnsupportedVersion,
+            Error::Invalid(m) if m.starts_with("already exists") => FbStatus::AlreadyExists,
+            Error::Invalid(m) if m.starts_with("no such folder") || m.starts_with("not found") => FbStatus::NotFound,
+            Error::Invalid(_) => FbStatus::Invalid,
+            Error::NotEnoughMemory(mb) => return Fail(FbStatus::NotEnoughMemory, mb.to_string()),
+            Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => FbStatus::NotFound,
+            Error::Io(_) | Error::Json(_) => FbStatus::Io,
+            Error::Changed => FbStatus::Changed,
+            Error::Integrity(_) => FbStatus::Integrity,
+            Error::ConfigTampered => FbStatus::ConfigTampered,
+            Error::RekeyPending => FbStatus::RekeyPending,
+            Error::NoSuchMember(_) => FbStatus::NoSuchMember,
+        };
+        Fail(code, e.to_string())
+    }
+}
+
+type R<T> = std::result::Result<T, Fail>;
+
+fn invalid(m: &str) -> Fail {
+    Fail(FbStatus::Invalid, m.into())
+}
+
+/// Run `f`, turning errors and panics into a status and message.
+fn guard(err: *mut *mut c_char, f: impl FnOnce() -> R<()>) -> FbStatus {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let (code, msg) = match r {
+        Ok(Ok(())) => return FbStatus::Ok,
+        Ok(Err(Fail(c, m))) => (c, m),
+        Err(_) => (FbStatus::Internal, "internal error in the FolderBunker engine".to_string()),
+    };
+    if !err.is_null() {
+        unsafe { *err = to_c(&msg) };
+    }
+    code
+}
+
+fn to_c(s: &str) -> *mut c_char {
+    CString::new(s.replace('\0', "")).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+unsafe fn s<'a>(p: *const c_char) -> R<&'a str> {
+    if p.is_null() {
+        return Err(invalid("missing string argument"));
+    }
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| invalid("string is not UTF-8"))
+}
+
+unsafe fn opt_s<'a>(p: *const c_char) -> R<Option<&'a str>> {
+    if p.is_null() { Ok(None) } else { unsafe { s(p) }.map(Some) }
+}
+
+unsafe fn handle<'a>(v: *const FbVault) -> R<&'a FbVault> {
+    unsafe { v.as_ref() }.ok_or_else(|| invalid("no vault handle"))
+}
+
+fn local_of(p: Option<&str>) -> Option<LocalState> {
+    p.filter(|s| !s.is_empty()).map(LocalState::new)
+}
+
+fn out<T>(p: *mut T, v: T) -> R<()> {
+    if p.is_null() {
+        return Err(invalid("missing output argument"));
+    }
+    unsafe { p.write(v) };
+    Ok(())
+}
+
+fn boxed(dir: PathBuf, vault: Vault, local: Option<LocalState>) -> *mut FbVault {
+    Box::into_raw(Box::new(FbVault { inner: Mutex::new(Inner::new(dir, vault, local)) }))
+}
+
+fn lock(v: &FbVault) -> std::sync::MutexGuard<'_, Inner> {
+    v.inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cost(m_kib: u32, t: u32, p: u32) -> KdfCost {
+    KdfCost { m_kib, t, p }
+}
+
+/// Split "a/b/c.txt" into (folder id of a/b, "c.txt").
+fn parent_and_name<'a>(i: &Inner, path: &'a str) -> R<(DirId, &'a str)> {
+    let mut parts = Tree::split(path);
+    let name = parts.pop().ok_or_else(|| invalid("empty path"))?;
+    let id = disk::resolve_dir(&i.dir, &i.tree, &parts).map_err(|_| Fail(FbStatus::NotFound, format!("not found: {path}")))?;
+    Ok((id, name))
+}
+
+fn folder(i: &Inner, path: &str) -> R<DirId> {
+    disk::resolve_dir(&i.dir, &i.tree, &Tree::split(path)).map_err(|_| Fail(FbStatus::NotFound, format!("not found: {path}")))
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_string_free(p: *mut c_char) {
+    if !p.is_null() {
+        let mut c = unsafe { CString::from_raw(p) }.into_bytes();
+        zeroize::Zeroize::zeroize(&mut c);
+    }
+}
+
+/// Bytes returned by the engine.
+#[repr(C)]
+pub struct FbBytes {
+    pub ptr: *mut u8,
+    pub len: usize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_bytes_free(b: FbBytes) {
+    if !b.ptr.is_null() {
+        let mut v = unsafe { Vec::from_raw_parts(b.ptr, b.len, b.len) };
+        zeroize::Zeroize::zeroize(&mut v);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_vault_free(v: *mut FbVault) {
+    if !v.is_null() {
+        drop(unsafe { Box::from_raw(v) });
+    }
+}
+
+/// Format version this engine writes (2).
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_format_version() -> u32 {
+    folderbunker_core::FORMAT_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// Create and unlock. `local_dir` (may be null): this computer's folder for per-vault state.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_create(
+    dir: *const c_char,
+    password: *const c_char,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    recovery_key_out: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, pw, local) = unsafe { (PathBuf::from(s(dir)?), s(password)?, local_of(opt_s(local_dir)?)) };
+        let c = store::create(&dir, pw, cost(m_kib, t, p))?;
+        out(recovery_key_out, to_c(&c.recovery_key))?;
+        out(vault_out, boxed(dir, c.vault, local))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_unlock_password(
+    dir: *const c_char,
+    password: *const c_char,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, pw, local) = unsafe { (PathBuf::from(s(dir)?), s(password)?, local_of(opt_s(local_dir)?)) };
+        let v = Vault::unlock_with_password(store::load_config(&dir)?, pw)?;
+        out(vault_out, boxed(dir, v, local))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_unlock_recovery_key(
+    dir: *const c_char,
+    recovery_key: *const c_char,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, rk, local) = unsafe { (PathBuf::from(s(dir)?), s(recovery_key)?, local_of(opt_s(local_dir)?)) };
+        let v = Vault::unlock_with_recovery_key(store::load_config(&dir)?, rk)?;
+        out(vault_out, boxed(dir, v, local))
+    })
+}
+
+/// Unlock as a team member, with the 32-byte seed of their FolderBunker identity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_unlock_member(
+    dir: *const c_char,
+    seed: *const u8,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, local) = unsafe { (PathBuf::from(s(dir)?), local_of(opt_s(local_dir)?)) };
+        if seed.is_null() {
+            return Err(invalid("missing seed"));
+        }
+        let mut sd = Zeroizing::new([0u8; 32]);
+        sd.copy_from_slice(unsafe { std::slice::from_raw_parts(seed, 32) });
+        let v = Vault::unlock_as_member(store::load_config(&dir)?, &Identity::from_seed(*sd))?;
+        out(vault_out, boxed(dir, v, local))
+    })
+}
+
+/// Unlock with a 32-byte master key the app kept (Touch ID); checked against the vault on disk.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_unlock_master_key(
+    dir: *const c_char,
+    key: *const u8,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, local) = unsafe { (PathBuf::from(s(dir)?), local_of(opt_s(local_dir)?)) };
+        if key.is_null() {
+            return Err(invalid("missing key"));
+        }
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(unsafe { std::slice::from_raw_parts(key, 32) });
+        let v = store::unlock_with_master_key(&dir, &k)?;
+        out(vault_out, boxed(dir, v, local))
+    })
+}
+
+/// Copy the master key into `out32` (32 bytes), for the app's hardware-protected store.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_master_key(v: *const FbVault, out32: *mut u8, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        if out32.is_null() {
+            return Err(invalid("missing output"));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(i.vault.master_key().as_ptr(), out32, 32) };
+        Ok(())
+    })
+}
+
+/// 1 if `dir` holds a vault config.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_is_vault(dir: *const c_char) -> i32 {
+    unsafe { s(dir) }.map(|d| store::is_vault(Path::new(d)) as i32).unwrap_or(0)
+}
+
+/// Vault facts as JSON: {"format":2,"vault_id":"…","key_epoch":1,"m_kib":…,"t":…,"p":…,"members":[{"id","name"}]}.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_info(v: *const FbVault, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let c = &i.vault.config;
+        let pc = i.vault.password_cost();
+        let members: Vec<_> = c.members.iter().map(|m| serde_json::json!({"id": m.id, "name": m.name})).collect();
+        let j = serde_json::json!({
+            "format": c.format, "vault_id": c.vault_id, "key_epoch": c.key_epoch,
+            "m_kib": pc.map(|x| x.m_kib), "t": pc.map(|x| x.t), "p": pc.map(|x| x.p),
+            "members": members,
+        });
+        out(json_out, to_c(&j.to_string()))
+    })
+}
+
+/// Password cost stored in a vault's config, without unlocking (all three 0 if none).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_password_cost_at(dir: *const c_char, m_kib: *mut u32, t: *mut u32, p: *mut u32) -> FbStatus {
+    guard(std::ptr::null_mut(), || {
+        let dir = PathBuf::from(unsafe { s(dir)? });
+        let c = store::load_config(&dir)?;
+        let (a, b, cc) = c.password.map(|s| (s.m_kib, s.t, s.p)).unwrap_or((0, 0, 0));
+        out(m_kib, a)?;
+        out(t, b)?;
+        out(p, cc)
+    })
+}
+
+/// 1 if the vault at `dir` lists a member with this FolderBunker ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_has_member_at(dir: *const c_char, id: *const c_char) -> i32 {
+    let r = (|| -> R<bool> {
+        let (dir, id) = unsafe { (PathBuf::from(s(dir)?), s(id)?) };
+        Ok(store::load_config(&dir)?.members.iter().any(|m| m.id == id))
+    })();
+    r.map(|b| b as i32).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Integrity (format 2)
+
+fn kind_name(k: &IssueKind) -> &'static str {
+    match k {
+        IssueKind::Missing => "missing",
+        IssueKind::Unexpected => "unexpected",
+        IssueKind::Changed => "changed",
+        IssueKind::ManifestDamaged => "manifest_damaged",
+        IssueKind::StateDamaged => "state_damaged",
+    }
+}
+
+fn checked_json(c: &store::Checked) -> String {
+    let issues: Vec<_> = c
+        .report
+        .issues
+        .iter()
+        .map(|x| serde_json::json!({"kind": kind_name(&x.kind), "path": x.path, "is_folder": x.is_folder}))
+        .collect();
+    serde_json::json!({
+        "clean": c.is_clean(), "counter": c.report.counter,
+        "rolled_back_from": c.rolled_back_from, "repaired": c.repaired, "issues": issues,
+    })
+    .to_string()
+}
+
+/// Run right after unlock: `{"clean":bool,"counter":n,"rolled_back_from":n|null,"repaired":n,"issues":[{"kind","path","is_folder"}]}`.
+/// Kinds: missing, unexpected, changed, manifest_damaged, state_damaged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_check(v: *const FbVault, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        let Inner { dir, vault, local, .. } = &mut *i;
+        let c = store::check(dir, vault, local.as_ref())?;
+        i.reset_tree();
+        out(json_out, to_c(&checked_json(&c)))
+    })
+}
+
+/// "Accept these changes": re-sign the vault as it is now. Same JSON as `fb_check`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_accept_changes(v: *const FbVault, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let c = store::accept_changes(&i.dir, &i.vault, i.local.as_ref())?;
+        out(json_out, to_c(&checked_json(&c)))
+    })
+}
+
+/// "Open the older version anyway" for one file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_accept_file(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (parent, name) = parent_and_name(&i, unsafe { s(path)? })?;
+        Ok(disk::accept_file_version(&i.dir, &i.tree, &parent, name)?)
+    })
+}
+
+/// Put back this computer's intact copy of the config. `*restored_out` = 1 if there was one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_restore_config(
+    dir: *const c_char,
+    local_dir: *const c_char,
+    restored_out: *mut i32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, local) = unsafe { (PathBuf::from(s(dir)?), s(local_dir)?) };
+        let r = store::restore_config_backup(&dir, &LocalState::new(local))?;
+        out(restored_out, r as i32)
+    })
+}
+
+/// Upgrade a format 1 vault to format 2 (no file re-encrypted).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_upgrade(v: *const FbVault, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        let Inner { dir, vault, local, .. } = &mut *i;
+        store::upgrade(dir, vault, local.as_ref())?;
+        i.reset_tree();
+        Ok(())
+    })
+}
+
+/// "Go back to format 1".
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_downgrade(v: *const FbVault, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        let Inner { dir, vault, local, .. } = &mut *i;
+        store::downgrade(dir, vault, local.as_ref())?;
+        i.reset_tree();
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Files and folders
+
+/// Read a whole file. `unchecked` = 1 skips the format 2 version check ("open the older version anyway").
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_read(
+    v: *const FbVault,
+    path: *const c_char,
+    unchecked: i32,
+    bytes_out: *mut FbBytes,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let path = unsafe { s(path)? };
+        let (parent, name) = parent_and_name(&i, path)?;
+        let mut data = Vec::new();
+        if unchecked != 0 {
+            disk::read_file_unchecked(&i.dir, &i.tree, &parent, name, &mut data)?;
+        } else {
+            disk::read_file(&i.dir, &i.tree, &parent, name, &mut data)?;
+        }
+        data.shrink_to_fit();
+        let mut data = std::mem::ManuallyDrop::new(data.into_boxed_slice());
+        out(bytes_out, FbBytes { ptr: data.as_mut_ptr(), len: data.len() })
+    })
+}
+
+/// Write (create or replace) a whole file. A new name that differs only in case from an existing
+/// entry, or a folder of the same name, gives FB_ALREADY_EXISTS.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_write(
+    v: *const FbVault,
+    path: *const c_char,
+    data: *const u8,
+    len: usize,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let path = unsafe { s(path)? };
+        let (parent, name) = parent_and_name(&i, path)?;
+        match disk::find_ignore_case(&i.dir, &i.tree, &parent, name)? {
+            Some((_, EntryKind::Folder)) => return Err(Fail(FbStatus::AlreadyExists, format!("already exists: {path}"))),
+            Some((n, EntryKind::File)) if n != name => {
+                return Err(Fail(FbStatus::AlreadyExists, format!("already exists: {n}")));
+            }
+            _ => {}
+        }
+        let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len) } };
+        Ok(disk::write_file(&i.dir, &i.tree, &parent, name, bytes, true)?)
+    })
+}
+
+/// Make a folder, and any missing folders above it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_mkdir(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let mut id = ROOT_DIR_ID;
+        for part in Tree::split(unsafe { s(path)? }) {
+            id = match disk::child_dir(&i.dir, &i.tree, &id, part)? {
+                Some(c) => c,
+                None => {
+                    if let Some((n, _)) = disk::find_ignore_case(&i.dir, &i.tree, &id, part)? {
+                        return Err(Fail(FbStatus::AlreadyExists, format!("already exists: {n}")));
+                    }
+                    disk::mkdir(&i.dir, &i.tree, &id, part)?
+                }
+            };
+        }
+        Ok(())
+    })
+}
+
+/// List a folder as JSON: [{"name","dir":bool,"size":plain bytes,"modified":unix seconds}], sorted by name.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_list(v: *const FbVault, path: *const c_char, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let id = folder(&i, unsafe { s(path)? })?;
+        let storage = disk::storage(&i.dir, &i.tree, &id);
+        let mut rows = vec![];
+        for (name, kind, enc) in disk::list(&i.dir, &i.tree, &id)? {
+            let meta = std::fs::metadata(storage.join(&enc)).ok();
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let size = match kind {
+                EntryKind::File => disk::file_size(&i.dir, &i.tree, &id, &enc).unwrap_or(0),
+                EntryKind::Folder => 0,
+            };
+            rows.push(serde_json::json!({"name": name, "dir": kind == EntryKind::Folder, "size": size, "modified": modified}));
+        }
+        out(json_out, to_c(&serde_json::Value::Array(rows).to_string()))
+    })
+}
+
+/// One item as JSON: {"dir":bool,"size":n,"modified":unix seconds}. "" is the top folder.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_stat(v: *const FbVault, path: *const c_char, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let path = unsafe { s(path)? };
+        let (url, dir, size) = if Tree::split(path).is_empty() {
+            (disk::storage(&i.dir, &i.tree, &ROOT_DIR_ID), true, 0)
+        } else {
+            let (parent, name) = parent_and_name(&i, path)?;
+            let enc = i.tree.names().encrypt(&parent, name)?;
+            if !disk::list(&i.dir, &i.tree, &parent)?.iter().any(|(_, _, e)| *e == enc) {
+                return Err(Fail(FbStatus::NotFound, format!("not found: {path}")));
+            }
+            let url = disk::storage(&i.dir, &i.tree, &parent).join(&enc);
+            let dir = url.is_dir();
+            let size = if dir { 0 } else { disk::file_size(&i.dir, &i.tree, &parent, &enc)? };
+            (url, dir, size)
+        };
+        let modified = std::fs::metadata(&url)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        out(json_out, to_c(&serde_json::json!({"dir": dir, "size": size, "modified": modified}).to_string()))
+    })
+}
+
+/// Delete a file or a folder with everything in it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_remove(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (parent, name) = parent_and_name(&i, unsafe { s(path)? })?;
+        Ok(disk::remove(&i.dir, &i.tree, &parent, name)?)
+    })
+}
+
+/// Rename and/or move.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_move(v: *const FbVault, from: *const c_char, to: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (fp, fname) = parent_and_name(&i, unsafe { s(from)? })?;
+        let (tp, tname) = parent_and_name(&i, unsafe { s(to)? })?;
+        Ok(disk::rename(&i.dir, &i.tree, &fp, fname, &tp, tname)?)
+    })
+}
+
+/// Nuke (secure delete) a file or folder.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_nuke(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (parent, name) = parent_and_name(&i, unsafe { s(path)? })?;
+        Ok(nuke::nuke_entry(&i.dir, &i.tree, &parent, name)?)
+    })
+}
+
+/// Nuke a whole vault folder (needs no keys; the app asks for the password first).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_nuke_vault(dir: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || Ok(nuke::nuke_vault(Path::new(unsafe { s(dir)? }))?))
+}
+
+/// Shred one file outside a vault (decrypted temporary copies).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_shred_file(path: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || Ok(nuke::shred_file(Path::new(unsafe { s(path)? }))?))
+}
+
+/// Shred a folder outside a vault, with everything in it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_shred_dir(path: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || Ok(nuke::shred_dir(Path::new(unsafe { s(path)? }))?))
+}
+
+// ---------------------------------------------------------------------------
+// Password, recovery key, members
+
+/// Set a new password (and cost). Writes the config.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_change_password(
+    v: *const FbVault,
+    new_password: *const c_char,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        i.vault.change_password(unsafe { s(new_password)? }, cost(m_kib, t, p))?;
+        Ok(store::save_config(&i.dir, &i.vault)?)
+    })
+}
+
+/// Check the password, then re-make its slot with a new cost. Writes the config.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_set_password_cost(
+    v: *const FbVault,
+    password: *const c_char,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        i.vault.set_password_cost(unsafe { s(password)? }, cost(m_kib, t, p))?;
+        Ok(store::save_config(&i.dir, &i.vault)?)
+    })
+}
+
+/// 1 if `password` is this vault's password.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_check_password(v: *const FbVault, password: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        Ok(i.vault.check_password(unsafe { s(password)? })?)
+    })
+}
+
+/// A new recovery key for the same master key (files are not re-encrypted). Writes the config.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_reset_recovery_key(v: *const FbVault, key_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        let k = i.vault.reset_recovery_key()?;
+        store::save_config(&i.dir, &i.vault)?;
+        out(key_out, to_c(&k))
+    })
+}
+
+/// Give a teammate access (their public keys, base64). Writes the config. `id_out` gets their ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_add_member(
+    v: *const FbVault,
+    name: *const c_char,
+    x25519_b64: *const c_char,
+    mlkem1024_b64: *const c_char,
+    id_out: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let mut i = lock(unsafe { handle(v)? });
+        let public = PublicIdentity { x25519: unsafe { s(x25519_b64)? }.into(), mlkem1024: unsafe { s(mlkem1024_b64)? }.into() };
+        let id = i.vault.add_member(unsafe { s(name)? }, public)?;
+        store::save_config(&i.dir, &i.vault)?;
+        out(id_out, to_c(&id))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Re-key (VAULT_FORMAT.md 7)
+
+/// Progress callback: (context, files done, files in all).
+pub type FbProgress = Option<extern "C" fn(*mut c_void, u64, u64)>;
+
+struct Ctx(*mut c_void);
+unsafe impl Send for Ctx {}
+
+fn reporter(cb: FbProgress, ctx: *mut c_void) -> impl FnMut(Progress) {
+    let c = Ctx(ctx);
+    move |p: Progress| {
+        if let Some(f) = cb {
+            f(c.0, p.done, p.total)
+        }
+    }
+}
+
+/// Step 1: check the password and make the new keys (nothing is written). `new_password` may be
+/// null (keep it); `drop_member_id` may be null (or a member ID to remove). `recovery_key_out`
+/// gets the new recovery key when `new_recovery` is 1 (show it, then call `fb_rekey_run`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_rekey_prepare(
+    v: *const FbVault,
+    password: *const c_char,
+    new_password: *const c_char,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    new_recovery: i32,
+    drop_member_id: *const c_char,
+    new_vault_out: *mut *mut FbVault,
+    recovery_key_out: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (pw, np, drop) = unsafe { (s(password)?, opt_s(new_password)?, opt_s(drop_member_id)?) };
+        let (nv, rk) = match drop {
+            Some(id) => (i.vault.rekeyed_without_member(id, pw, cost(m_kib, t, p))?, None),
+            None => i.vault.rekeyed(pw, np, cost(m_kib, t, p), new_recovery != 0)?,
+        };
+        if !recovery_key_out.is_null() {
+            out(recovery_key_out, rk.map(|k| to_c(&k)).unwrap_or(std::ptr::null_mut()))?;
+        }
+        out(new_vault_out, boxed(i.dir.clone(), nv, i.local.clone()))
+    })
+}
+
+/// Step 2: re-encrypt everything with the new keys and commit. `new_vault` (from step 1) is
+/// consumed; on success `v` itself now holds the re-keyed vault.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_rekey_run(
+    v: *const FbVault,
+    new_vault: *mut FbVault,
+    progress: FbProgress,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        if new_vault.is_null() {
+            return Err(invalid("missing new vault"));
+        }
+        let new = unsafe { Box::from_raw(new_vault) }.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut i = lock(unsafe { handle(v)? });
+        let Inner { dir, vault, local, .. } = &mut *i;
+        let mut rep = reporter(progress, ctx);
+        let done = store::rekey(dir, vault, new.vault, local.as_ref(), &mut rep)?;
+        i.vault = done;
+        i.reset_tree();
+        Ok(())
+    })
+}
+
+/// 1 if an interrupted re-key waits at `dir`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_rekey_pending(dir: *const c_char) -> i32 {
+    unsafe { s(dir) }.map(|d| store::rekey_pending(Path::new(d)) as i32).unwrap_or(0)
+}
+
+/// Finish an interrupted re-key with the password (or the recovery key) of the re-keyed vault.
+/// FB_BAD_CREDENTIALS means these are not its new credentials (perhaps the old password).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_rekey_resume(
+    dir: *const c_char,
+    password: *const c_char,
+    recovery_key: *const c_char,
+    local_dir: *const c_char,
+    progress: FbProgress,
+    ctx: *mut c_void,
+    vault_out: *mut *mut FbVault,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, pw, rk, local) =
+            unsafe { (PathBuf::from(s(dir)?), opt_s(password)?, opt_s(recovery_key)?, local_of(opt_s(local_dir)?)) };
+        let new = store::rekey_unlock(&dir, pw, rk)?;
+        let mut rep = reporter(progress, ctx);
+        let v = store::rekey_resume(&dir, new, local.as_ref(), &mut rep)?;
+        out(vault_out, boxed(dir, v, local))
+    })
+}
+
+/// Roll back an interrupted re-key (needs no keys).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_rekey_cancel(dir: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || Ok(store::rekey_cancel(Path::new(unsafe { s(dir)? }))?))
+}
