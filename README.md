@@ -1,5 +1,9 @@
 # FolderBunker Engine
 
+[![CI](https://github.com/alpernesew-droid/folderbunker-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/alpernesew-droid/folderbunker-engine/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/alpernesew-droid/folderbunker-engine/actions/workflows/codeql.yml/badge.svg)](https://github.com/alpernesew-droid/folderbunker-engine/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/alpernesew-droid/folderbunker-engine/badge)](https://scorecard.dev/viewer/?uri=github.com/alpernesew-droid/folderbunker-engine)
+
 The open-source encryption engine behind [FolderBunker](https://folderbunker.com): the code that turns your files into a vault, and the exact byte-level rulebook every FolderBunker app follows.
 
 ## Why this is public
