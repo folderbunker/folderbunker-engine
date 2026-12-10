@@ -552,3 +552,24 @@ fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
+
+#[test]
+fn old_password_copies_are_removed_after_a_password_change() {
+    let tmp = Tmp::new("oldcopies");
+    let dir = tmp.vault();
+    let l = tmp.local();
+    let mut v = v1_vault(&tmp);
+    store::upgrade(&dir, &mut v, Some(&l)).unwrap();
+    let v1 = dir.join(format!("{CONFIG_FILE}.v1"));
+    assert!(v1.is_file());
+    // Saving without a key change keeps the format 1 copy.
+    store::save_config(&dir, &v).unwrap();
+    assert!(v1.is_file());
+    v.change_password("new", FAST).unwrap();
+    store::save_config_local(&dir, &v, Some(&l)).unwrap();
+    assert!(!v1.exists(), "the format 1 copy still opens with the old password");
+    let backup = l.config_backup(&v.config.vault_id).unwrap();
+    let c = folderbunker_core::vault::parse_config(&backup).unwrap();
+    assert!(Vault::unlock_with_password(c.clone(), "pw").is_err());
+    assert!(Vault::unlock_with_password(c, "new").is_ok());
+}

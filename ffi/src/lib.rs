@@ -654,7 +654,7 @@ pub unsafe extern "C" fn fb_change_password(
     guard(err, || {
         let mut i = lock(unsafe { handle(v)? });
         i.vault.change_password(unsafe { s(new_password)? }, cost(m_kib, t, p))?;
-        Ok(store::save_config(&i.dir, &i.vault)?)
+        Ok(store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?)
     })
 }
 
@@ -671,7 +671,7 @@ pub unsafe extern "C" fn fb_set_password_cost(
     guard(err, || {
         let mut i = lock(unsafe { handle(v)? });
         i.vault.set_password_cost(unsafe { s(password)? }, cost(m_kib, t, p))?;
-        Ok(store::save_config(&i.dir, &i.vault)?)
+        Ok(store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?)
     })
 }
 
@@ -690,7 +690,7 @@ pub unsafe extern "C" fn fb_reset_recovery_key(v: *const FbVault, key_out: *mut 
     guard(err, || {
         let mut i = lock(unsafe { handle(v)? });
         let k = i.vault.reset_recovery_key()?;
-        store::save_config(&i.dir, &i.vault)?;
+        store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?;
         out(key_out, to_c(&k))
     })
 }

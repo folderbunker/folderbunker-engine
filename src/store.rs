@@ -37,7 +37,38 @@ pub fn save_config(dir: &Path, v: &Vault) -> Result<()> {
     let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
     fs::write(&tmp, v.to_json()?)?;
     fs::rename(&tmp, dir.join(CONFIG_FILE))?;
+    forget_stale_v1_backup(dir, v);
     Ok(())
+}
+
+/// Like `save_config`, and also refresh this computer's copy of the config (VAULT_FORMAT.md
+/// 6.10), so a copy with an old password or recovery key is not kept. Use it after a password
+/// change, a new password cost or a new recovery key.
+pub fn save_config_local(dir: &Path, v: &Vault, local: Option<&LocalState>) -> Result<()> {
+    save_config(dir, v)?;
+    if let Some(l) = local {
+        l.save_config_backup(&v.config.vault_id, &v.to_json()?)?;
+    }
+    Ok(())
+}
+
+/// `vault.fbk.json.v1` (kept by the upgrade, VAULT_FORMAT.md 8.3) holds the password and
+/// recovery slots of the day of the upgrade. Once either changes, or the vault is re-keyed,
+/// it would let the old password or recovery key in, so it is shredded.
+fn forget_stale_v1_backup(dir: &Path, v: &Vault) {
+    let p = dir.join(format!("{CONFIG_FILE}.v1"));
+    let Ok(text) = fs::read_to_string(&p) else { return };
+    let stale = match parse_config(&text) {
+        Ok(old) => {
+            old.key_epoch != v.config.key_epoch
+                || serde_json::to_value(&old.password).ok() != serde_json::to_value(&v.config.password).ok()
+                || serde_json::to_value(&old.recovery).ok() != serde_json::to_value(&v.config.recovery).ok()
+        }
+        Err(_) => true,
+    };
+    if stale {
+        let _ = crate::nuke::shred_file(&p);
+    }
 }
 
 /// The tree an app should use for an unlocked vault: with this computer's journal

@@ -307,7 +307,8 @@ current header becomes the listed version). Nothing is deleted by any check or c
 
 6.10 Local copy of the config. Each computer keeps the last config that passed its MAC, and the folder it
 was in, and can put it back if the vault's config is deleted or damaged (the damaged file is kept as
-`vault.fbk.json.damaged`).
+`vault.fbk.json.damaged`). The copy is refreshed whenever this computer
+changes the password, its cost or the recovery key, so it does not keep an old password working.
 
 6.11 Rollback. Each computer remembers the highest change counter it has seen for each vault id. An
 unlock that finds a lower counter reports that the vault is older (a restored backup, or sync behind).
@@ -349,7 +350,9 @@ refuses to upgrade if anything fails, so a damaged vault is never sealed as if i
 
 8.3 Then: copy the config to `vault.fbk.json.v1` (and to the computer, 6.10), write every `dir.fbm` and
 `vault.fbs`, and commit by writing the config with `"format": 2` and its MAC. A crash before the commit
-leaves a format 1 vault with extra files that format 1 apps ignore (4A.3).
+leaves a format 1 vault with extra files that format 1 apps ignore (4A.3). `vault.fbk.json.v1` is shredded as soon as
+the password slot, the recovery slot or the key epoch differs from it (a password change, a new
+recovery key or a re-key), so it never lets an old password in.
 
 8.4 Going back: delete `vault.fbs`, write the config as format 1 (without `mac` or `prev`), then delete the
 manifests. Allowed only when no re-key is in progress.
