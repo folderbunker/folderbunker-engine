@@ -23,7 +23,7 @@ Version 2.0 · 10 December 2026 · Vault format 2 · Engine 0.2.0
 
 **1.4** In short: a 256-bit random master key protects everything. Your password unlocks it through deliberately slow, memory-hard hashing. A printed recovery key unlocks it through a hybrid of classical and post-quantum public-key cryptography, so an attacker would have to break both.
 
-**1.5** **Every way into a copied vault is quantum-resistant.** Quantum computers threaten public-key cryptography (RSA, elliptic curves), not symmetric encryption or password hashing. The password path uses no public-key cryptography at all, only Argon2id and AES-256-GCM, so there is nothing in it for a quantum computer to break. The recovery path is the only one stored in the vault that uses public-key cryptography, and there it is protected by NIST's post-quantum ML-KEM-1024 alongside X25519. Optional device unlock shortcuts (5.15) live outside the vault and are covered in 10.8.
+**1.5** **Every way into a copied vault is quantum-resistant.** Quantum computers threaten public-key cryptography (RSA, elliptic curves), not symmetric encryption or password hashing. The password path uses no public-key cryptography at all, only Argon2id and AES-256-GCM, so there is nothing in it for a quantum computer to break. The recovery path is the only one stored in the vault that uses public-key cryptography, and there it is protected by NIST's post-quantum ML-KEM-1024 alongside X25519. There is no third way in: no fingerprint, face or device PIN unlock (5.15).
 
 ## 2. Scope and status
 
@@ -125,14 +125,17 @@ Version 2.0 · 10 December 2026 · Vault format 2 · Engine 0.2.0
 
 **5.14** Unlocking with the recovery key needs no Argon2id, and the recovery key is not a password: at 256 random bits it cannot be guessed. After a recovery unlock the app asks for a new password.
 
-**5.15** **Device unlock shortcuts (optional).** Each app can remember an unlock on one device, so you need not type the password every time. These shortcuts are off by default, are stored outside the vault folder, and work only on the device that made them:
+**5.15** **Password only, by design.** FolderBunker opens only with its own password, or with the recovery key when the password is lost. There is no Touch ID, Windows Hello, face, fingerprint or device PIN unlock, and no copy of the password or the master key is kept in the Mac keychain, the Secure Enclave, Windows Hello or the TPM. This is deliberate:
 
-- **Windows (Windows Hello):** a FolderBunker key is created in Windows Hello (kept in the TPM when the PC has one, usable only after face, fingerprint or PIN). Its signature over a random challenge seals the password with AES-256-GCM, and the result is wrapped again with Windows DPAPI for the current user. Unlocking this way still runs the full Argon2id password check.
-- **Mac (Touch ID):** the password is sealed with AES-256-GCM under a key agreed with a P-256 key that never leaves the Mac's Secure Enclave. By default the Secure Enclave requires Touch ID or the login password before it helps.
+- **Your key stays in FolderBunker's own cryptography.** Everything that protects the vault is in this paper and in the open-source engine. Nothing depends on how Apple, Microsoft or a chip maker stores keys, on their software updates, or on a vendor account.
+- **A fingerprint or face can be forced, and a device PIN is short.** A biometric shortcut is only as strong as the device's unlock, which someone can compel or watch you type. Your FolderBunker password is a separate secret that only you know.
+- **One way in is one thing to protect.** Every extra unlock path is another place an attacker can try. With password only, there is exactly one secret to keep safe, plus the recovery key you store offline.
 
-Changing the password, a recovery-key reset, or nuking the vault deletes the saved shortcut. Locking still locks; the shortcut only replaces typing the password.
+The trade-off is convenience: you type the password each time you unlock. Versions that had Touch ID or Windows Hello unlock (Mac before 0.2, Windows before 0.3) left a sealed copy of the password on the device; current versions overwrite and delete it, and delete its device key, every time they start.
 
-**5.16** **Reserved for later: team members.** The format already defines member slots that use the same hybrid wrap for a teammate's FolderBunker ID, and the rules for removing a member (a re-key, 8.8, which leaves the removed member's slot out). Team sharing is switched off in current apps.
+**5.16** **Settings are protected too.** Changing a setting that could weaken the vault (auto-lock, showing the vault as a normal folder, the password, moving the folder) needs the vault's password, even while the vault is unlocked. Wrong passwords there count like wrong unlocks (5.9).
+
+**5.17** **Reserved for later: team members.** The format already defines member slots that use the same hybrid wrap for a teammate's FolderBunker ID, and the rules for removing a member (a re-key, 8.8, which leaves the removed member's slot out). Team sharing is switched off in current apps.
 
 ## 6. File contents
 
@@ -255,7 +258,6 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 - **Password path:** Argon2id and AES-256-GCM only. There is no public-key step, so Shor's algorithm has nothing to attack. Grover's algorithm can, in theory, speed up searching by a square-root factor: against 256-bit keys that leaves about 128 bits, which is considered secure. Against a password it would mean running Argon2id, with 1 GiB of memory per guess, inside a quantum computer, which is far beyond any foreseeable machine.
 - **Recovery path:** the only place public-key cryptography is used, and the reason ML-KEM-1024 is there. An attacker must break both X25519 and ML-KEM-1024 (section 5.13).
 - **Everything else** (file contents, names, folder structure) uses 256-bit symmetric keys derived from the master key.
-- **Device unlock shortcuts** (5.15) use each platform's own hardware security, which today relies partly on classical public-key cryptography (P-256 in the Mac's Secure Enclave, Windows Hello keys). They never leave the device, and with today's computers a copied shortcut file opens nothing without that device's chip. A future quantum computer could weaken this protection for a shortcut file that was copied off the device, for example in a backup, which is one more reason they are off by default. They are a convenience you can leave off if you want only the password and recovery paths.
 
 **10.9** **Why the password path has no ML-KEM.** Adding a post-quantum key exchange to the password path would not make it stronger. Its key pair would have to be derived from the password, so an attacker who could guess the password could rebuild the key pair, and one who could not guess it would gain nothing from attacking ML-KEM. The strength of the password path rests, with or without quantum computers, on the password and on Argon2id. No product can honestly be called "quantum-proof"; FolderBunker uses NIST's standardised post-quantum algorithm wherever public-key cryptography is used, and large symmetric keys everywhere else.
 
@@ -279,7 +281,7 @@ Changing the password, a recovery-key reset, or nuking the vault deletes the sav
 | Memory wiping | `zeroize` 1 |
 | Canonical JSON for the settings MAC | `serde_json` (with the engine's own RFC 8785 key ordering) |
 
-**11.2** On Mac, the app calls the same Rust engine through a C interface (`ffi/include/folderbunker.h`), built as a universal library for Apple silicon and Intel Macs. Apple CryptoKit is still used for Touch ID (Secure Enclave) shortcuts and to read vaults from the early preview format. Both apps must pass every shared test vault.
+**11.2** On Mac, the app calls the same Rust engine through a C interface (`ffi/include/folderbunker.h`), built as a universal library for Apple silicon and Intel Macs. Apple CryptoKit is still used only to read vaults from the early preview format. Both apps must pass every shared test vault.
 
 **11.3** The engine's source code, the vault format specification and the test vaults are published under the GNU GPL v3 or later at <https://github.com/alpernesew-droid/folderbunker-engine>, so anyone can read, build and test them. The apps' user interfaces are separate.
 
