@@ -1,0 +1,2 @@
+# Test vectors are binary reference data: never change line endings.
+tests/vectors/** binary
