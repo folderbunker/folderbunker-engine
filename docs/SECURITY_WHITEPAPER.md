@@ -49,7 +49,7 @@ Version 2.0 · 10 December 2026 · Vault format 2 · Engine 0.2.0
 - **Confidentiality.** File contents, file names, folder names and the folder tree cannot be read without the password or the recovery key.
 - **Integrity of each file.** Any change to an encrypted file, including cutting it short or reordering its chunks, is detected, and the file refuses to open instead of returning altered data.
 - **Integrity of the whole vault (format 2).** Deleting a file or folder, putting back a deleted or older encrypted copy, swapping two files' contents, rolling the whole vault back to an earlier copy, or changing the settings file is detected and reported when the vault is unlocked or the file is opened (section 7A).
-- **No back door.** There is no master password, key escrow or server-side copy of any key. FolderBunker the company cannot open your vault, and cannot help anyone else do so.
+- **No back door.** There is no master password, key escrow or server-side copy of any key. Nobody at FolderBunker can open your vault, and cannot help anyone else do so.
 
 **3.3** FolderBunker does **not** defend against the following. These limits are explained further in section 10.
 
