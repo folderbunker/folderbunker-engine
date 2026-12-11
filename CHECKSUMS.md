@@ -6,8 +6,8 @@
 
 | File | Version | SHA-256 |
 |---|---|---|
-| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.7 (signed and notarized) | `4166ea14fa1bd02e0f0404217df92fe45fe34040975b9111332695fc77e62301` |
-| FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.1 | `bdf5a235934ebedb6fd706ac963776285d5a07c9bc48ff40306745311f06febd` |
+| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.8 (signed and notarized) | `9bd73db588005c6b11878250785c1a6dc07f1be12876b3fc9b09a9b56a848242` |
+| FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.3 | `28bad7ee336ea9d53619e788abe389061847b111a43f2529a0e43cd98c7444ec` |
 
 3. How to check a download:
    - Mac, in Terminal: `shasum -a 256 ~/Downloads/FolderBunker.dmg`
