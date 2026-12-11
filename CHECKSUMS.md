@@ -6,7 +6,7 @@
 
 | File | Version | SHA-256 |
 |---|---|---|
-| FolderBunker.dmg (Mac, Apple silicon, macOS 26 or later) | 0.2.4 | `b4f9088d464bb4dcfc55d7bd77323d98f1e039f6877f96eaecb6add4caf67faa` |
+| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.7 | `75ee9af0c44895c66b98f4cd6234e7ac9123909cc7c9e63c99b5c73fc0ef2eda` |
 | FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.1 | `bdf5a235934ebedb6fd706ac963776285d5a07c9bc48ff40306745311f06febd` |
 
 3. How to check a download:
