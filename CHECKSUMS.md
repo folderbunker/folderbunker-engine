@@ -6,13 +6,13 @@
 
 | File | Version | SHA-256 |
 |---|---|---|
-| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.7 | `75ee9af0c44895c66b98f4cd6234e7ac9123909cc7c9e63c99b5c73fc0ef2eda` |
+| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.7 (signed and notarized) | `4166ea14fa1bd02e0f0404217df92fe45fe34040975b9111332695fc77e62301` |
 | FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.1 | `bdf5a235934ebedb6fd706ac963776285d5a07c9bc48ff40306745311f06febd` |
 
 3. How to check a download:
    - Mac, in Terminal: `shasum -a 256 ~/Downloads/FolderBunker.dmg`
    - Windows, in PowerShell: `Get-FileHash $HOME\Downloads\FolderBunker.exe -Algorithm SHA256`
 
-4. Both apps use this engine (vault format 2, engine 0.2.0). The apps' user interfaces are not part of this repository. Until the apps are signed with Apple and Microsoft developer certificates, download them only from folderbunker.com.
+4. Both apps use this engine (vault format 2, engine 0.2.0). The apps' user interfaces are not part of this repository. The Mac app is signed with the Apple Developer ID "Developer ID Application: Alper Nese (LJ579PJY74)" and notarized by Apple; on a Mac you can check this with `spctl -a -vvv -t open --context context:primary-signature ~/Downloads/FolderBunker.dmg`. The Windows app is not yet signed with a Microsoft certificate, so download it only from folderbunker.com.
 
 5. This file is updated with every new app download. Its Git history keeps the checksums of earlier versions.
