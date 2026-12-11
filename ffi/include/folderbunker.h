@@ -78,6 +78,8 @@ FbStatus fb_downgrade(const FbVault *v, char **err);
 
 /* Files and folders. List JSON: [{"name","dir","size","modified"}]; stat JSON: {"dir","size","modified"}. */
 FbStatus fb_read(const FbVault *v, const char *path, int32_t unchecked, FbBytes *bytes_out, char **err);
+/* Only len bytes from offset (fewer at the end of the file). */
+FbStatus fb_read_range(const FbVault *v, const char *path, uint64_t offset, size_t len, FbBytes *bytes_out, char **err);
 FbStatus fb_write(const FbVault *v, const char *path, const uint8_t *data, size_t len, char **err);
 FbStatus fb_mkdir(const FbVault *v, const char *path, char **err);
 FbStatus fb_list(const FbVault *v, const char *path, char **json_out, char **err);

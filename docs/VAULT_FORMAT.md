@@ -201,6 +201,13 @@ stored as ciphertext || tag(16).
 
 5.4 Encrypted size = 76 + plain size + 16 x (floor(plain size / 65,536) + 1).
 
+5.5 Reading part of a file (for example to play a video without decrypting all of it): read the header, then only the
+chunks that cover the wanted bytes. Chunk i starts at 76 + i x 65,552. Each chunk is decrypted and authenticated with its own
+index and with the last-chunk flag set only for chunk floor(plain size / 65,536), so a chunk moved, swapped or cut short still
+fails. In a format 2 vault the header must first match the fingerprint in the folder manifest (6.4, 6.8), exactly as for a full read.
+Chunks that are not read are not checked; a full read still checks every chunk. Engine: `file::decrypt_range`,
+`disk::read_file_range`; C interface: `fb_read_range`.
+
 ## 5A. Nuke (secure delete)
 
 Not a format change: Nuke only destroys existing files. Mac and Windows follow the same steps

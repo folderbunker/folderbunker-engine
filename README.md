@@ -23,7 +23,7 @@ The open-source encryption engine behind [FolderBunker](https://folderbunker.com
 | `src/hybrid.rs` | Hybrid post-quantum key wrapping: X25519 + ML-KEM-1024 (FIPS 203), combined with HKDF-SHA-256. |
 | `src/names.rs` | Encrypted file and folder names (AES-256-SIV). |
 | `src/tree.rs` | Encrypted folder structure, so the vault reveals no names or layout. |
-| `src/file.rs` | Encrypted file contents: AES-256-GCM in 64 KiB chunks, with truncation and reordering detection. |
+| `src/file.rs` | Encrypted file contents: AES-256-GCM in 64 KiB chunks, with truncation and reordering detection, and partial reads for video playback (`decrypt_range`). |
 | `src/integrity.rs` | Whole-vault integrity (format 2): sealed folder manifests and a sealed vault state, so deleted, swapped or rolled-back files are detected. |
 | `src/local.rs` | What each computer remembers about a vault (last seen state, config backup, crash journal). |
 | `src/store.rs` | Creating, opening, checking, upgrading and re-keying a vault on disk, with safe resume after a crash. |

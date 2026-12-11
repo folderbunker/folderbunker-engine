@@ -20,7 +20,7 @@
 //!           AAD = header[0..76]; each chunk = ct || tag(16).
 //!   The final chunk has last = 1 and may be shorter (or empty).
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -193,6 +193,38 @@ pub fn decrypt_stream(content_key: &[u8; 32], mut input: impl Read, mut out: imp
     Ok(())
 }
 
+/// Decrypt only `len` bytes from `offset` (less at the end of the file), for playing a video without
+/// decrypting all of it. Every chunk read is authenticated, with its place in the file; the rest of the
+/// file is not looked at. `input` starts at the header.
+pub fn decrypt_range(content_key: &[u8; 32], mut input: impl Read + Seek, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut header = [0u8; HEADER_LEN];
+    input.seek(SeekFrom::Start(0))?;
+    if read_full(&mut input, &mut header)? != HEADER_LEN {
+        return Err(Error::Invalid("file too short".into()));
+    }
+    let fc = FileCipher::open(content_key, &header)?;
+    let plain = plain_len(input.seek(SeekFrom::End(0))?)?;
+    let end = offset.saturating_add(len as u64).min(plain);
+    if offset >= end {
+        return Ok(Vec::new());
+    }
+    let (chunk, full) = (CHUNK_LEN as u64, (CHUNK_LEN + TAG_LEN) as u64);
+    let (first, final_index) = (offset / chunk, plain / chunk);
+    let mut out = Vec::with_capacity((end - offset) as usize);
+    let mut sealed = vec![0u8; CHUNK_LEN + TAG_LEN];
+    input.seek(SeekFrom::Start(HEADER_LEN as u64 + first * full))?;
+    for index in first..=(end - 1) / chunk {
+        let n = read_full(&mut input, &mut sealed)?;
+        let i = u32::try_from(index).map_err(|_| Error::Tampered)?;
+        let data = Zeroizing::new(fc.decrypt_chunk(i, index == final_index, &sealed[..n])?);
+        let start = index * chunk;
+        let from = offset.saturating_sub(start) as usize;
+        let to = (end - start).min(chunk) as usize;
+        out.extend_from_slice(data.get(from..to).ok_or(Error::Tampered)?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +260,37 @@ mod tests {
         let cut = &enc[..HEADER_LEN + 2 * (CHUNK_LEN + TAG_LEN)];
         assert!(decrypt_stream(&key, cut, &mut Vec::new()).is_err());
         assert!(decrypt_stream(&[4u8; 32], &enc[..], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn ranges_match_the_whole_file() {
+        let key = [3u8; 32];
+        for len in [0, 1, CHUNK_LEN - 1, CHUNK_LEN, CHUNK_LEN + 1, 3 * CHUNK_LEN, 3 * CHUNK_LEN + 7] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let mut enc = Vec::new();
+            encrypt_stream(&key, &data[..], &mut enc).unwrap();
+            let c = CHUNK_LEN;
+            for at in [0, 1, c - 1, c, c + 1, 2 * c, 3 * c, 3 * c + 6, 4 * c] {
+                for want in [0, 1, 2, c, c + 2, 5 * c] {
+                    let got = decrypt_range(&key, std::io::Cursor::new(&enc), at as u64, want).unwrap();
+                    assert_eq!(got, &data[at.min(len)..(at + want).min(len)], "len {len} at {at} want {want}");
+                }
+            }
+            assert!(decrypt_range(&key, std::io::Cursor::new(&enc), u64::MAX, usize::MAX).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn ranges_notice_changes() {
+        let key = [3u8; 32];
+        let mut enc = Vec::new();
+        encrypt_stream(&key, &vec![5u8; 3 * CHUNK_LEN][..], &mut enc).unwrap();
+        let full = CHUNK_LEN + TAG_LEN;
+        let mut flipped = enc.clone();
+        flipped[HEADER_LEN + full + 9] ^= 1;
+        assert!(decrypt_range(&key, std::io::Cursor::new(&flipped), CHUNK_LEN as u64, 10).is_err());
+        // Cut off after whole chunks: what is now the last chunk was not sealed as the last.
+        let cut = &enc[..HEADER_LEN + 2 * full];
+        assert!(decrypt_range(&key, std::io::Cursor::new(cut), CHUNK_LEN as u64 + 1, 10).is_err());
     }
 }

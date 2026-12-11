@@ -343,17 +343,35 @@ pub mod disk {
         read_file_inner(root, t, parent, name, out, false)
     }
 
+    /// Like `read_file`, but only `len` bytes from `offset`.
+    pub fn read_file_range(root: &Path, t: &Tree, parent: &DirId, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let enc = t.names().encrypt(parent, name)?;
+        let mut input = fs::File::open(storage(root, t, parent).join(&enc))?;
+        let mut header = [0u8; crate::file::HEADER_LEN];
+        input.read_exact(&mut header).map_err(|_| Error::Invalid("file too short".into()))?;
+        check_version(root, t, parent, &enc, &header)?;
+        crate::file::decrypt_range(t.content_key(), input, offset, len)
+    }
+
+    /// In a format 2 vault, `Error::Changed` unless the file with this header is the one its folder lists.
+    fn check_version(root: &Path, t: &Tree, parent: &DirId, enc: &str, header: &[u8; crate::file::HEADER_LEN]) -> Result<()> {
+        if t.integrity().is_some() {
+            let m = integrity::load_manifest(root, t, parent)?;
+            match m.entries.get(enc) {
+                Some(e) if e.kind == EntryKind::File && e.fingerprint == integrity::header_fingerprint(header) => {}
+                _ => return Err(Error::Changed),
+            }
+        }
+        Ok(())
+    }
+
     fn read_file_inner(root: &Path, t: &Tree, parent: &DirId, name: &str, out: impl std::io::Write, checked: bool) -> Result<()> {
         let enc = t.names().encrypt(parent, name)?;
         let mut input = std::io::BufReader::new(fs::File::open(storage(root, t, parent).join(&enc))?);
         let mut header = [0u8; crate::file::HEADER_LEN];
         input.read_exact(&mut header).map_err(|_| Error::Invalid("file too short".into()))?;
-        if checked && t.integrity().is_some() {
-            let m = integrity::load_manifest(root, t, parent)?;
-            match m.entries.get(&enc) {
-                Some(e) if e.kind == EntryKind::File && e.fingerprint == integrity::header_fingerprint(&header) => {}
-                _ => return Err(Error::Changed),
-            }
+        if checked {
+            check_version(root, t, parent, &enc, &header)?;
         }
         crate::file::decrypt_stream(t.content_key(), (&header[..]).chain(input), out)
     }

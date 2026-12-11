@@ -487,6 +487,26 @@ pub unsafe extern "C" fn fb_read(
     })
 }
 
+/// Read `len` bytes of a file from `offset` (fewer at its end), with the format 2 version check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_read_range(
+    v: *const FbVault,
+    path: *const c_char,
+    offset: u64,
+    len: usize,
+    bytes_out: *mut FbBytes,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let path = unsafe { s(path)? };
+        let (parent, name) = parent_and_name(&i, path)?;
+        let data = disk::read_file_range(&i.dir, &i.tree, &parent, name, offset, len)?;
+        let mut data = std::mem::ManuallyDrop::new(data.into_boxed_slice());
+        out(bytes_out, FbBytes { ptr: data.as_mut_ptr(), len: data.len() })
+    })
+}
+
 /// Write (create or replace) a whole file. A new name that differs only in case from an existing
 /// entry, or a folder of the same name, gives FB_ALREADY_EXISTS.
 #[unsafe(no_mangle)]

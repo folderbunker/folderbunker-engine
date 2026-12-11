@@ -55,3 +55,10 @@ path = "fuzz_targets/recovery_key.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "file_range"
+path = "fuzz_targets/file_range.rs"
+test = false
+doc = false
+bench = false
