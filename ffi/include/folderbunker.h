@@ -32,6 +32,7 @@ typedef enum {
     FB_NOT_FOUND = 11,
     FB_ALREADY_EXISTS = 12,
     FB_NO_SUCH_MEMBER = 13,
+    FB_CANCELLED = 14,        /* the progress callback asked to stop */
     FB_INTERNAL = 99
 } FbStatus;
 
@@ -43,6 +44,8 @@ typedef struct {
 } FbBytes;
 
 typedef void (*FbProgress)(void *ctx, uint64_t done, uint64_t total);
+/* Progress for a job that can be stopped: return nonzero to cancel it. */
+typedef int32_t (*FbProgressCancel)(void *ctx, uint64_t done, uint64_t total);
 
 void fb_string_free(char *s);
 void fb_bytes_free(FbBytes b);
@@ -81,6 +84,12 @@ FbStatus fb_read(const FbVault *v, const char *path, int32_t unchecked, FbBytes 
 /* Only len bytes from offset (fewer at the end of the file). */
 FbStatus fb_read_range(const FbVault *v, const char *path, uint64_t offset, size_t len, FbBytes *bytes_out, char **err);
 FbStatus fb_write(const FbVault *v, const char *path, const uint8_t *data, size_t len, char **err);
+/* Encrypt the file at `source` (a path on this computer) into the vault at `path`, for big files:
+ * read in pieces, encrypted without holding the vault's lock, checked against the source byte for
+ * byte, then put in place. progress (may be NULL) gets bytes done of twice the file's size; return
+ * nonzero from it to stop (FB_CANCELLED, nothing left behind). FB_INTEGRITY if the check fails. */
+FbStatus fb_write_file(const FbVault *v, const char *path, const char *source, FbProgressCancel progress,
+                       void *ctx, char **err);
 FbStatus fb_mkdir(const FbVault *v, const char *path, char **err);
 FbStatus fb_list(const FbVault *v, const char *path, char **json_out, char **err);
 FbStatus fb_stat(const FbVault *v, const char *path, char **json_out, char **err);

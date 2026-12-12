@@ -299,37 +299,124 @@ pub mod disk {
                 return Err(Error::Invalid(format!("already exists: {existing}")));
             }
         }
+        let staged = stage_file(root, t, parent, name, input)?;
+        commit_staged(root, t, parent, name, staged, replace)
+    }
+
+    /// A file encrypted under a temporary name, not yet in its folder (see `stage_file`).
+    pub struct Staged {
+        tmp: std::path::PathBuf,
+        enc: String,
+        header: [u8; crate::file::HEADER_LEN],
+    }
+
+    impl Staged {
+        /// Removes the temporary file (Cancel, or a check that failed).
+        pub fn discard(self) {
+            let _ = fs::remove_file(&self.tmp);
+        }
+
+        /// True if the encrypted file decrypts to exactly what `original` holds, read to its end.
+        /// Reads the temporary file in 64 KiB chunks, so a big file needs no more memory than that.
+        pub fn matches(&self, t: &Tree, original: impl std::io::Read) -> Result<bool> {
+            let input = std::io::BufReader::new(fs::File::open(&self.tmp)?);
+            let mut cmp = Compare { original, same: true };
+            if let Err(e) = crate::file::decrypt_stream(t.content_key(), input, &mut cmp) {
+                // Once a difference is found the original is no longer read, so an error then is
+                // the encrypted copy's; before that, it may be the original's (or Cancel).
+                return if cmp.same { Err(e) } else { Ok(false) };
+            }
+            let mut rest = [0u8; 1];
+            Ok(cmp.same && read_some(&mut cmp.original, &mut rest)? == 0)
+        }
+    }
+
+    fn read_some(r: &mut impl std::io::Read, buf: &mut [u8]) -> Result<usize> {
+        loop {
+            match r.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return Ok(other?),
+            }
+        }
+    }
+
+    /// A writer that compares what is written with `original`, byte for byte.
+    struct Compare<R> {
+        original: R,
+        same: bool,
+    }
+
+    impl<R: std::io::Read> std::io::Write for Compare<R> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.same {
+                let mut theirs = vec![0u8; buf.len()];
+                if let Err(e) = self.original.read_exact(&mut theirs) {
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                        return Err(e);
+                    }
+                    self.same = false;
+                } else if theirs != buf {
+                    self.same = false;
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Step 1 of a write: encrypt `input` to a temporary file in `parent`'s folder. Nothing in the
+    /// vault changes yet, so this (the slow part for a big file) can run while the vault is in use.
+    /// If `input` fails (for example because the person pressed Cancel), the temporary file is removed.
+    pub fn stage_file(root: &Path, t: &Tree, parent: &DirId, name: &str, input: impl std::io::Read) -> Result<Staged> {
         let enc = t.names().encrypt(parent, name)?;
         let dir = storage(root, t, parent);
         let tmp = dir.join(format!("{enc}.tmp"));
         let out = std::io::BufWriter::new(fs::File::create(&tmp)?);
-        let header = match crate::file::encrypt_stream(t.content_key(), std::io::BufReader::new(input), out) {
-            Ok(h) => h,
+        match crate::file::encrypt_stream(t.content_key(), std::io::BufReader::new(input), out) {
+            Ok(header) => Ok(Staged { tmp, enc, header }),
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
-                return Err(e);
+                Err(e)
             }
-        };
-        let j = Journaled::start(t, &[*parent])?;
-        let mut removed = None;
-        if replace {
-            if let Some((existing, EntryKind::File)) = find_ignore_case(root, t, parent, name)? {
+        }
+    }
+
+    /// Step 2 of a write: put the staged file in place as `name`, replacing a file of that name
+    /// when `replace` is true, and record it in the folder's manifest. Quick.
+    pub fn commit_staged(root: &Path, t: &Tree, parent: &DirId, name: &str, staged: Staged, replace: bool) -> Result<()> {
+        let r = (|| {
+            let existing = find_ignore_case(root, t, parent, name)?;
+            if let Some((n, kind)) = &existing {
+                if !replace || *kind == EntryKind::Folder {
+                    return Err(Error::Invalid(format!("already exists: {n}")));
+                }
+            }
+            let dir = storage(root, t, parent);
+            let j = Journaled::start(t, &[*parent])?;
+            let mut removed = None;
+            if let Some((existing, EntryKind::File)) = existing {
                 let old = t.names().encrypt(parent, &existing)?;
-                if old != enc {
+                if old != staged.enc {
                     fs::remove_file(dir.join(&old))?;
                     removed = Some(old);
                 }
             }
+            fs::rename(&staged.tmp, dir.join(&staged.enc))?;
+            integrity::update(root, t, parent, |m| {
+                if let Some(old) = &removed {
+                    m.entries.remove(old);
+                }
+                let fp = integrity::header_fingerprint(&staged.header);
+                m.entries.insert(staged.enc.clone(), Entry { kind: EntryKind::File, fingerprint: fp, child: None });
+            })?;
+            j.done()
+        })();
+        if r.is_err() && staged.tmp.exists() {
+            let _ = fs::remove_file(&staged.tmp);
         }
-        fs::rename(&tmp, dir.join(&enc))?;
-        integrity::update(root, t, parent, |m| {
-            if let Some(old) = &removed {
-                m.entries.remove(old);
-            }
-            let fp = integrity::header_fingerprint(&header);
-            m.entries.insert(enc.clone(), Entry { kind: EntryKind::File, fingerprint: fp, child: None });
-        })?;
-        j.done()
+        r
     }
 
     /// Decrypt file `name` in `parent` into `out`. In a format 2 vault the file must be

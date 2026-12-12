@@ -597,3 +597,60 @@ fn reader_reads_any_part_and_refuses_a_swapped_file() {
     fs::copy(enc_path(&dir, &v, &[], "a.txt"), enc_path(&dir, &v, &[], "film.mp4")).unwrap();
     assert!(matches!(disk::open_reader(&dir, &t, &ROOT_DIR_ID, "film.mp4"), Err(Error::Changed)));
 }
+
+/// Adding a big file in steps: encrypted to a temporary file, checked against the original, then
+/// put in place. A staged file is not in the vault until committed, and a discarded one leaves nothing.
+#[test]
+fn staged_write_checks_then_commits_and_discard_leaves_nothing() {
+    let tmp = Tmp::new("staged");
+    let dir = tmp.vault();
+    let v = sample(&tmp);
+    let t = v.tree();
+    let film: Vec<u8> = (0..400_003u32).map(|i| (i * 13 % 253) as u8).collect();
+
+    let staged = disk::stage_file(&dir, &t, &ROOT_DIR_ID, "film.mp4", &film[..]).unwrap();
+    assert!(disk::find_ignore_case(&dir, &t, &ROOT_DIR_ID, "film.mp4").unwrap().is_none(), "not in the vault yet");
+    assert!(staged.matches(&t, &film[..]).unwrap());
+    let mut changed = film.clone();
+    changed[300_000] ^= 1;
+    assert!(!staged.matches(&t, &changed[..]).unwrap());
+    assert!(!staged.matches(&t, &film[..film.len() - 1]).unwrap(), "a shorter original");
+    let mut longer = film.clone();
+    longer.push(0);
+    assert!(!staged.matches(&t, &longer[..]).unwrap(), "a longer original");
+    disk::commit_staged(&dir, &t, &ROOT_DIR_ID, "film.mp4", staged, true).unwrap();
+    let mut back = vec![];
+    disk::read_file(&dir, &t, &ROOT_DIR_ID, "film.mp4", &mut back).unwrap();
+    assert_eq!(back, film);
+    let report = folderbunker_core::integrity::check(&dir, &t).unwrap();
+    assert!(report.issues.is_empty(), "the manifest lists it: {:?}", report.issues);
+
+    let before = count_files(&dir);
+    let staged = disk::stage_file(&dir, &t, &ROOT_DIR_ID, "other.mp4", &film[..]).unwrap();
+    staged.discard();
+    assert_eq!(count_files(&dir), before, "nothing left behind");
+
+    // An input that fails half way (Cancel) leaves no temporary file either.
+    struct Failing(usize);
+    impl std::io::Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(9);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    assert!(disk::stage_file(&dir, &t, &ROOT_DIR_ID, "half.mp4", Failing(200_000)).is_err());
+    assert_eq!(count_files(&dir), before);
+}
+
+fn count_files(d: &std::path::Path) -> usize {
+    fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| if e.path().is_dir() { count_files(&e.path()) } else { 1 })
+        .sum()
+}

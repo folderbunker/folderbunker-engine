@@ -42,6 +42,7 @@ pub enum FbStatus {
     NotFound = 11,
     AlreadyExists = 12,
     NoSuchMember = 13,
+    Cancelled = 14,
     Internal = 99,
 }
 
@@ -53,17 +54,18 @@ pub struct FbVault {
 struct Inner {
     dir: PathBuf,
     vault: Vault,
-    tree: Tree,
+    /// Shared, so a long write can encrypt without holding the vault's lock (see `fb_write_file`).
+    tree: std::sync::Arc<Tree>,
     local: Option<LocalState>,
 }
 
 impl Inner {
     fn new(dir: PathBuf, vault: Vault, local: Option<LocalState>) -> Self {
-        let tree = store::tree_for(&vault, local.as_ref());
+        let tree = std::sync::Arc::new(store::tree_for(&vault, local.as_ref()));
         Inner { dir, vault, tree, local }
     }
     fn reset_tree(&mut self) {
-        self.tree = store::tree_for(&self.vault, self.local.as_ref());
+        self.tree = std::sync::Arc::new(store::tree_for(&self.vault, self.local.as_ref()));
     }
 }
 
@@ -530,6 +532,107 @@ pub unsafe extern "C" fn fb_write(
         }
         let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len) } };
         Ok(disk::write_file(&i.dir, &i.tree, &parent, name, bytes, true)?)
+    })
+}
+
+/// Progress for a job that can be stopped: return nonzero to cancel.
+pub type FbProgressCancel = Option<extern "C" fn(*mut c_void, u64, u64) -> i32>;
+
+/// A file being read for `fb_write_file`: reports bytes read (encrypting, then checking, so the
+/// total is twice the file's size) and stops with FB_CANCELLED when the callback asks.
+struct Counted<'a> {
+    file: std::io::BufReader<std::fs::File>,
+    done: &'a std::cell::Cell<u64>,
+    total: u64,
+    cb: FbProgressCancel,
+    ctx: *mut c_void,
+    cancelled: &'a std::cell::Cell<bool>,
+}
+
+impl std::io::Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.get() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = self.file.read(buf)?;
+        let done = self.done.get() + n as u64;
+        self.done.set(done);
+        if let Some(f) = self.cb {
+            if f(self.ctx, done, self.total) != 0 {
+                self.cancelled.set(true);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Encrypt the file at `source` (a path on this computer) into the vault at `path`, replacing a
+/// file there. Made for big files: the source is read in 64 KiB pieces (never all in memory),
+/// encrypted to a temporary file without holding the vault's lock (so other calls, such as
+/// listing a folder, are not kept waiting), then decrypted again and compared with the source
+/// byte for byte, and only then put in place. `progress` (may be NULL) gets bytes done of the
+/// total, which is twice the file's size; returning nonzero stops it with FB_CANCELLED, and
+/// nothing is left behind. FB_INTEGRITY if the check finds a difference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_write_file(
+    v: *const FbVault,
+    path: *const c_char,
+    source: *const c_char,
+    progress: FbProgressCancel,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let path = unsafe { s(path)? };
+        let source = Path::new(unsafe { s(source)? });
+        let vault = unsafe { handle(v)? };
+        let (dir, tree, parent, name) = {
+            let i = lock(vault);
+            let (parent, name) = parent_and_name(&i, path)?;
+            match disk::find_ignore_case(&i.dir, &i.tree, &parent, name)? {
+                Some((_, EntryKind::Folder)) => return Err(Fail(FbStatus::AlreadyExists, format!("already exists: {path}"))),
+                Some((n, EntryKind::File)) if n != name => {
+                    return Err(Fail(FbStatus::AlreadyExists, format!("already exists: {n}")));
+                }
+                _ => {}
+            }
+            (i.dir.clone(), i.tree.clone(), parent, name.to_string())
+        };
+        let total = std::fs::metadata(source).map_err(Error::from)?.len().saturating_mul(2);
+        let (done, cancelled) = (std::cell::Cell::new(0u64), std::cell::Cell::new(false));
+        let open = || -> R<Counted<'_>> {
+            let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(source).map_err(Error::from)?);
+            Ok(Counted { file, done: &done, total, cb: progress, ctx, cancelled: &cancelled })
+        };
+        let stop = || Fail(FbStatus::Cancelled, "cancelled".into());
+        let staged = match disk::stage_file(&dir, &tree, &parent, &name, open()?) {
+            Ok(staged) => staged,
+            Err(_) if cancelled.get() => return Err(stop()),
+            Err(e) => return Err(e.into()),
+        };
+        let same = staged.matches(&tree, open()?);
+        if cancelled.get() {
+            staged.discard();
+            return Err(stop());
+        }
+        match same {
+            Ok(true) => {}
+            Ok(false) => {
+                staged.discard();
+                return Err(Fail(FbStatus::Integrity, format!("the encrypted copy of {name} did not match the original")));
+            }
+            Err(e) => {
+                staged.discard();
+                return Err(e.into());
+            }
+        }
+        let i = lock(vault);
+        if !std::sync::Arc::ptr_eq(&i.tree, &tree) {
+            // The vault's keys changed meanwhile (a re-key or format change): start again.
+            staged.discard();
+            return Err(Fail(FbStatus::Invalid, "the vault changed while the file was being added; add it again".into()));
+        }
+        Ok(disk::commit_staged(&i.dir, &i.tree, &parent, &name, staged, true)?)
     })
 }
 
