@@ -573,3 +573,27 @@ fn old_password_copies_are_removed_after_a_password_change() {
     assert!(Vault::unlock_with_password(c.clone(), "pw").is_err());
     assert!(Vault::unlock_with_password(c, "new").is_ok());
 }
+
+/// The in-app video player reads any part of a file, in any order, through one reader.
+#[test]
+fn reader_reads_any_part_and_refuses_a_swapped_file() {
+    let tmp = Tmp::new("reader");
+    let dir = tmp.vault();
+    let v = sample(&tmp);
+    let t = v.tree();
+    let film: Vec<u8> = (0..300_011u32).map(|i| (i * 7 % 251) as u8).collect();
+    disk::write_file(&dir, &t, &ROOT_DIR_ID, "film.mp4", &film[..], false).unwrap();
+    let mut r = disk::open_reader(&dir, &t, &ROOT_DIR_ID, "film.mp4").unwrap();
+    assert_eq!(r.size(), film.len() as u64);
+    // Backwards and across chunk edges, as a player seeking about would.
+    for (at, len) in [(299_000u64, 5_000usize), (0, 10), (65_530, 20), (131_072, 65_536), (12, 1), (300_010, 1), (300_011, 9)] {
+        let mut buf = vec![0u8; len];
+        let n = r.read_at(at, &mut buf).unwrap();
+        let end = (at as usize + len).min(film.len());
+        let start = (at as usize).min(film.len());
+        assert_eq!(&buf[..n], &film[start..end], "at {at} len {len}");
+    }
+    // A different file's contents put in place of this one (the attack in section 6) is refused on open.
+    fs::copy(enc_path(&dir, &v, &[], "a.txt"), enc_path(&dir, &v, &[], "film.mp4")).unwrap();
+    assert!(matches!(disk::open_reader(&dir, &t, &ROOT_DIR_ID, "film.mp4"), Err(Error::Changed)));
+}

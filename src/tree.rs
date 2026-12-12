@@ -353,6 +353,76 @@ pub mod disk {
         crate::file::decrypt_range(t.content_key(), input, offset, len)
     }
 
+    /// Opens file `name` in `parent` for reading any part of it, as often as needed: what the
+    /// in-app video player uses. The file is checked against its folder manifest once, here, and
+    /// kept open, so a copy swapped in later is not read. Only the 64 KiB chunks asked for are
+    /// decrypted, in memory, each authenticated with its place in the file.
+    pub fn open_reader(root: &Path, t: &Tree, parent: &DirId, name: &str) -> Result<RangeReader> {
+        let enc = t.names().encrypt(parent, name)?;
+        let mut file = fs::File::open(storage(root, t, parent).join(&enc))?;
+        let mut header = [0u8; crate::file::HEADER_LEN];
+        file.read_exact(&mut header).map_err(|_| Error::Invalid("file too short".into()))?;
+        check_version(root, t, parent, &enc, &header)?;
+        let plain = crate::file::plain_len(file.metadata()?.len())?;
+        let cipher = crate::file::FileCipher::open(t.content_key(), &header)?;
+        Ok(RangeReader { file, cipher, plain, cached: None })
+    }
+
+    /// See `open_reader`.
+    pub struct RangeReader {
+        file: fs::File,
+        cipher: crate::file::FileCipher,
+        plain: u64,
+        /// The last chunk decrypted (players often read a chunk in several small pieces).
+        cached: Option<(u64, zeroize::Zeroizing<Vec<u8>>)>,
+    }
+
+    impl RangeReader {
+        /// The decrypted size.
+        pub fn size(&self) -> u64 {
+            self.plain
+        }
+
+        fn chunk(&mut self, index: u64) -> Result<&[u8]> {
+            use crate::file::{CHUNK_LEN, HEADER_LEN, TAG_LEN};
+            use std::io::{Seek, SeekFrom};
+            if self.cached.as_ref().map(|c| c.0) != Some(index) {
+                let last = self.plain / CHUNK_LEN as u64;
+                let start = HEADER_LEN as u64 + index * (CHUNK_LEN + TAG_LEN) as u64;
+                let len = if index == last { (self.plain - index * CHUNK_LEN as u64) as usize + TAG_LEN } else { CHUNK_LEN + TAG_LEN };
+                let mut sealed = vec![0u8; len];
+                self.file.seek(SeekFrom::Start(start))?;
+                self.file.read_exact(&mut sealed).map_err(|_| Error::Tampered)?;
+                let i = u32::try_from(index).map_err(|_| Error::Tampered)?;
+                let plain = zeroize::Zeroizing::new(self.cipher.decrypt_chunk(i, index == last, &sealed)?);
+                self.cached = Some((index, plain));
+            }
+            Ok(&self.cached.as_ref().expect("just filled").1)
+        }
+
+        /// Fills `buf` from `offset`; returns how many bytes were read (0 at the end).
+        pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            use crate::file::CHUNK_LEN;
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset.saturating_add(done as u64);
+                if at >= self.plain {
+                    break;
+                }
+                let index = at / CHUNK_LEN as u64;
+                let within = (at % CHUNK_LEN as u64) as usize;
+                let c = self.chunk(index)?;
+                if within >= c.len() {
+                    break;
+                }
+                let n = (c.len() - within).min(buf.len() - done);
+                buf[done..done + n].copy_from_slice(&c[within..within + n]);
+                done += n;
+            }
+            Ok(done)
+        }
+    }
+
     /// In a format 2 vault, `Error::Changed` unless the file with this header is the one its folder lists.
     fn check_version(root: &Path, t: &Tree, parent: &DirId, enc: &str, header: &[u8; crate::file::HEADER_LEN]) -> Result<()> {
         if t.integrity().is_some() {
