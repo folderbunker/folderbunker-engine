@@ -1,6 +1,6 @@
 [package]
 name = "folderbunker-ffi"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "C interface to the FolderBunker engine, for the Mac app (Swift) and other native apps"

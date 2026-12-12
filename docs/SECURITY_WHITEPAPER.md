@@ -88,7 +88,7 @@ Version 2.0 · 10 December 2026 · Vault format 2 · Engine 0.2.0
 
 ### Password slot
 
-**5.3** The password is turned into a 256-bit key-encryption key with **Argon2id version 1.3** (RFC 9106), using a fresh random 16-byte salt per slot. That key seals the master key with AES-256-GCM (random 96-bit nonce, 128-bit tag).
+**5.3** The password is turned into a 256-bit key-encryption key with **Argon2id version 1.3** (RFC 9106), using a fresh random 16-byte salt per slot. That key seals the master key with AES-256-GCM (random 96-bit nonce, 128-bit tag). The password is first put in Unicode NFC form, so a password with letters such as ü, ş or é opens the vault whichever way the keyboard, system or password manager encoded them; slots made before this still open (VAULT_FORMAT.md 3.4.6).
 
 **5.4** Argon2id is memory-hard: every single guess must fill and repeatedly read a large block of memory. This is what makes mass guessing on graphics cards and custom chips slow and expensive. The cost is set by three parameters stored in the slot:
 

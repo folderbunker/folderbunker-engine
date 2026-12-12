@@ -183,6 +183,28 @@ fn slot_aad(vault_id: &str, epoch: u32, kind: &str) -> Vec<u8> {
     format!("FolderBunker v1 vault {vault_id} epoch {epoch} slot {kind}").into_bytes()
 }
 
+/// The forms of a password to try at unlock, best first (VAULT_FORMAT.md 3.4.6): NFC, then the
+/// bytes as typed, then NFD, without repeats. New password slots are made from the NFC form, so
+/// the same password typed on any keyboard or pasted from any password manager opens the vault.
+/// Slots made before this change used the bytes as typed; the other two forms still open them.
+fn password_forms(password: &str) -> Vec<Zeroizing<String>> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut forms: Vec<Zeroizing<String>> = Vec::with_capacity(3);
+    for f in [password.nfc().collect::<String>(), password.to_owned(), password.nfd().collect::<String>()] {
+        let f = Zeroizing::new(f);
+        if !forms.iter().any(|g| **g == *f) {
+            forms.push(f);
+        }
+    }
+    forms
+}
+
+/// The NFC form a new password slot is made from.
+fn password_nfc(password: &str) -> Zeroizing<String> {
+    use unicode_normalization::UnicodeNormalization;
+    Zeroizing::new(password.nfc().collect())
+}
+
 fn password_kek(password: &str, salt: &[u8], cost: KdfCost) -> Result<Zeroizing<[u8; 32]>> {
     if cost.m_kib > MAX_M_KIB {
         return Err(Error::Invalid(format!("password memory cost {} KiB is above the 4 GiB limit", cost.m_kib)));
@@ -238,7 +260,7 @@ impl Vault {
 
     fn make_password_slot(c: &VaultConfig, master: &[u8; 32], password: &str, cost: KdfCost) -> Result<PasswordSlot> {
         let salt = random::<16>();
-        let kek = password_kek(password, &salt, cost)?;
+        let kek = password_kek(&password_nfc(password), &salt, cost)?;
         Ok(PasswordSlot {
             kdf: "argon2id".into(),
             m_kib: cost.m_kib,
@@ -268,10 +290,21 @@ impl Vault {
             return Err(Error::Invalid(format!("unknown kdf {}", slot.kdf)));
         }
         let cost = KdfCost { m_kib: slot.m_kib, t: slot.t, p: slot.p };
-        let kek = password_kek(password, &unb64(&slot.salt)?, cost)?;
+        let salt = unb64(&slot.salt)?;
+        let sealed = unb64(&slot.sealed)?;
         let aad = slot_aad(&config.vault_id, config.key_epoch, "password");
-        let m = open(&kek, &unb64(&slot.sealed)?, &aad, Error::BadCredentials)?;
-        Ok(Zeroizing::new(to_array(&m)?))
+        for form in password_forms(password) {
+            let kek = password_kek(&form, &salt, cost)?;
+            match open(&kek, &sealed, &aad, Error::BadCredentials) {
+                Ok(m) => {
+                    let m = Zeroizing::new(m);
+                    return Ok(Zeroizing::new(to_array(&m)?));
+                }
+                Err(Error::BadCredentials) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::BadCredentials)
     }
 
     /// Check `password` against this unlocked vault's password slot.
@@ -608,6 +641,59 @@ mod tests {
     use super::*;
 
     const FAST: KdfCost = KdfCost { m_kib: 1024, t: 1, p: 1 };
+
+    // "Gökyüzü şifresi" with precomposed letters (NFC) and with base letters plus combining marks (NFD).
+    const PW_NFC: &str = "G\u{f6}ky\u{fc}z\u{fc} \u{15f}ifresi";
+    const PW_NFD: &str = "Go\u{308}kyu\u{308}zu\u{308} s\u{327}ifresi";
+
+    #[test]
+    fn password_opens_in_any_unicode_form() {
+        assert_ne!(PW_NFC.as_bytes(), PW_NFD.as_bytes());
+        for made_with in [PW_NFC, PW_NFD] {
+            let c = Vault::create(made_with, FAST).unwrap();
+            let json = c.vault.to_json().unwrap();
+            for typed in [PW_NFC, PW_NFD] {
+                let v = Vault::unlock_with_password(parse_config(&json).unwrap(), typed).unwrap();
+                assert_eq!(v.content_key(), c.vault.content_key());
+                v.check_password(typed).unwrap();
+            }
+            assert!(matches!(
+                Vault::unlock_with_password(parse_config(&json).unwrap(), "Gokyuzu sifresi"),
+                Err(Error::BadCredentials)
+            ));
+        }
+    }
+
+    /// Slots made before passwords were normalized hold the bytes as typed. Both forms still open them.
+    #[test]
+    fn old_slots_from_raw_bytes_still_open() {
+        for raw in [PW_NFD, PW_NFC] {
+            let mut c = Vault::create("placeholder", FAST).unwrap();
+            let salt = random::<16>();
+            let kek = password_kek(raw, &salt, FAST).unwrap();
+            let cfg = &mut c.vault.config;
+            cfg.password = Some(PasswordSlot {
+                kdf: "argon2id".into(),
+                m_kib: FAST.m_kib,
+                t: FAST.t,
+                p: FAST.p,
+                salt: b64(&salt),
+                sealed: b64(&seal(&kek, c.vault.master.as_slice(), &slot_aad(&cfg.vault_id, cfg.key_epoch, "password"))),
+            });
+            let json = c.vault.to_json().unwrap();
+            for typed in [PW_NFC, PW_NFD] {
+                let v = Vault::unlock_with_password(parse_config(&json).unwrap(), typed).unwrap();
+                assert_eq!(v.content_key(), c.vault.content_key());
+            }
+        }
+    }
+
+    #[test]
+    fn plain_ascii_password_is_tried_once() {
+        assert_eq!(password_forms("correct horse").len(), 1);
+        assert_eq!(password_forms(PW_NFC).len(), 2);
+        assert_eq!(password_forms(PW_NFD).len(), 2);
+    }
 
     #[test]
     fn password_and_recovery() {

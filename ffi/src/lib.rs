@@ -10,6 +10,17 @@
 //! * Strings and byte buffers returned to the caller are freed with `fb_string_free` / `fb_bytes_free`.
 //! * Handles are thread-safe (one lock per vault) and freed with `fb_vault_free`.
 //! * Panics never cross the boundary: they become `FB_INTERNAL`.
+//!
+//! Safety rules for every `unsafe` function here (the "# Safety" note on each points to this list):
+//! * A `*const c_char` argument is null where the header allows it, or points to a NUL-terminated
+//!   string that stays valid and unchanged for the whole call.
+//! * A byte pointer with a length points to that many readable bytes for the whole call.
+//! * An out-pointer (`err`, `out`, `bytes_out`, ...) is null where allowed, or valid for one write.
+//! * An `FbVault` handle came from this library and has not been passed to `fb_vault_free`.
+//! * A string, buffer or handle given to a `*_free` function came from this library and is freed once.
+//! * A callback and its context stay valid until the call returns.
+
+#![allow(clippy::collapsible_if)]
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -172,8 +183,10 @@ fn folder(i: &Inner, path: &str) -> R<DirId> {
 // ---------------------------------------------------------------------------
 // Memory
 
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
-pub extern "C" fn fb_string_free(p: *mut c_char) {
+pub unsafe extern "C" fn fb_string_free(p: *mut c_char) {
     if !p.is_null() {
         let mut c = unsafe { CString::from_raw(p) }.into_bytes();
         zeroize::Zeroize::zeroize(&mut c);
@@ -187,16 +200,20 @@ pub struct FbBytes {
     pub len: usize,
 }
 
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
-pub extern "C" fn fb_bytes_free(b: FbBytes) {
+pub unsafe extern "C" fn fb_bytes_free(b: FbBytes) {
     if !b.ptr.is_null() {
         let mut v = unsafe { Vec::from_raw_parts(b.ptr, b.len, b.len) };
         zeroize::Zeroize::zeroize(&mut v);
     }
 }
 
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
-pub extern "C" fn fb_vault_free(v: *mut FbVault) {
+pub unsafe extern "C" fn fb_vault_free(v: *mut FbVault) {
     if !v.is_null() {
         drop(unsafe { Box::from_raw(v) });
     }
@@ -211,6 +228,8 @@ pub extern "C" fn fb_format_version() -> u32 {
 // ---------------------------------------------------------------------------
 // Create and unlock. `local_dir` (may be null): this computer's folder for per-vault state.
 
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_create(
     dir: *const c_char,
@@ -231,6 +250,8 @@ pub unsafe extern "C" fn fb_create(
     })
 }
 
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_unlock_password(
     dir: *const c_char,
@@ -246,6 +267,8 @@ pub unsafe extern "C" fn fb_unlock_password(
     })
 }
 
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_unlock_recovery_key(
     dir: *const c_char,
@@ -262,6 +285,8 @@ pub unsafe extern "C" fn fb_unlock_recovery_key(
 }
 
 /// Unlock as a team member, with the 32-byte seed of their FolderBunker identity.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_unlock_member(
     dir: *const c_char,
@@ -283,6 +308,8 @@ pub unsafe extern "C" fn fb_unlock_member(
 }
 
 /// Unlock with a 32-byte master key the app kept (Touch ID); checked against the vault on disk.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_unlock_master_key(
     dir: *const c_char,
@@ -304,6 +331,8 @@ pub unsafe extern "C" fn fb_unlock_master_key(
 }
 
 /// Copy the master key into `out32` (32 bytes), for the app's hardware-protected store.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_master_key(v: *const FbVault, out32: *mut u8, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -317,12 +346,16 @@ pub unsafe extern "C" fn fb_master_key(v: *const FbVault, out32: *mut u8, err: *
 }
 
 /// 1 if `dir` holds a vault config.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_is_vault(dir: *const c_char) -> i32 {
     unsafe { s(dir) }.map(|d| store::is_vault(Path::new(d)) as i32).unwrap_or(0)
 }
 
 /// Vault facts as JSON: {"format":2,"vault_id":"…","key_epoch":1,"m_kib":…,"t":…,"p":…,"members":[{"id","name"}]}.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_info(v: *const FbVault, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -340,6 +373,8 @@ pub unsafe extern "C" fn fb_info(v: *const FbVault, json_out: *mut *mut c_char, 
 }
 
 /// Password cost stored in a vault's config, without unlocking (all three 0 if none).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_password_cost_at(dir: *const c_char, m_kib: *mut u32, t: *mut u32, p: *mut u32) -> FbStatus {
     guard(std::ptr::null_mut(), || {
@@ -353,6 +388,8 @@ pub unsafe extern "C" fn fb_password_cost_at(dir: *const c_char, m_kib: *mut u32
 }
 
 /// 1 if the vault at `dir` lists a member with this FolderBunker ID.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_has_member_at(dir: *const c_char, id: *const c_char) -> i32 {
     let r = (|| -> R<bool> {
@@ -391,6 +428,8 @@ fn checked_json(c: &store::Checked) -> String {
 
 /// Run right after unlock: `{"clean":bool,"counter":n,"rolled_back_from":n|null,"repaired":n,"issues":[{"kind","path","is_folder"}]}`.
 /// Kinds: missing, unexpected, changed, manifest_damaged, state_damaged.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_check(v: *const FbVault, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -403,6 +442,8 @@ pub unsafe extern "C" fn fb_check(v: *const FbVault, json_out: *mut *mut c_char,
 }
 
 /// "Accept these changes": re-sign the vault as it is now. Same JSON as `fb_check`.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_accept_changes(v: *const FbVault, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -413,6 +454,8 @@ pub unsafe extern "C" fn fb_accept_changes(v: *const FbVault, json_out: *mut *mu
 }
 
 /// "Open the older version anyway" for one file.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_accept_file(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -423,6 +466,8 @@ pub unsafe extern "C" fn fb_accept_file(v: *const FbVault, path: *const c_char, 
 }
 
 /// Put back this computer's intact copy of the config. `*restored_out` = 1 if there was one.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_restore_config(
     dir: *const c_char,
@@ -438,6 +483,8 @@ pub unsafe extern "C" fn fb_restore_config(
 }
 
 /// Upgrade a format 1 vault to format 2 (no file re-encrypted).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_upgrade(v: *const FbVault, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -450,6 +497,8 @@ pub unsafe extern "C" fn fb_upgrade(v: *const FbVault, err: *mut *mut c_char) ->
 }
 
 /// "Go back to format 1".
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_downgrade(v: *const FbVault, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -465,6 +514,8 @@ pub unsafe extern "C" fn fb_downgrade(v: *const FbVault, err: *mut *mut c_char) 
 // Files and folders
 
 /// Read a whole file. `unchecked` = 1 skips the format 2 version check ("open the older version anyway").
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_read(
     v: *const FbVault,
@@ -490,6 +541,8 @@ pub unsafe extern "C" fn fb_read(
 }
 
 /// Read `len` bytes of a file from `offset` (fewer at its end), with the format 2 version check.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_read_range(
     v: *const FbVault,
@@ -511,6 +564,8 @@ pub unsafe extern "C" fn fb_read_range(
 
 /// Write (create or replace) a whole file. A new name that differs only in case from an existing
 /// entry, or a folder of the same name, gives FB_ALREADY_EXISTS.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_write(
     v: *const FbVault,
@@ -573,6 +628,8 @@ impl std::io::Read for Counted<'_> {
 /// byte for byte, and only then put in place. `progress` (may be NULL) gets bytes done of the
 /// total, which is twice the file's size; returning nonzero stops it with FB_CANCELLED, and
 /// nothing is left behind. FB_INTEGRITY if the check finds a difference.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_write_file(
     v: *const FbVault,
@@ -637,6 +694,8 @@ pub unsafe extern "C" fn fb_write_file(
 }
 
 /// Make a folder, and any missing folders above it.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_mkdir(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -658,6 +717,8 @@ pub unsafe extern "C" fn fb_mkdir(v: *const FbVault, path: *const c_char, err: *
 }
 
 /// List a folder as JSON: [{"name","dir":bool,"size":plain bytes,"modified":unix seconds}], sorted by name.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_list(v: *const FbVault, path: *const c_char, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -684,6 +745,8 @@ pub unsafe extern "C" fn fb_list(v: *const FbVault, path: *const c_char, json_ou
 }
 
 /// One item as JSON: {"dir":bool,"size":n,"modified":unix seconds}. "" is the top folder.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_stat(v: *const FbVault, path: *const c_char, json_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -713,6 +776,8 @@ pub unsafe extern "C" fn fb_stat(v: *const FbVault, path: *const c_char, json_ou
 }
 
 /// Delete a file or a folder with everything in it.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_remove(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -723,6 +788,8 @@ pub unsafe extern "C" fn fb_remove(v: *const FbVault, path: *const c_char, err: 
 }
 
 /// Rename and/or move.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_move(v: *const FbVault, from: *const c_char, to: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -734,6 +801,8 @@ pub unsafe extern "C" fn fb_move(v: *const FbVault, from: *const c_char, to: *co
 }
 
 /// Nuke (secure delete) a file or folder.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_nuke(v: *const FbVault, path: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -744,18 +813,24 @@ pub unsafe extern "C" fn fb_nuke(v: *const FbVault, path: *const c_char, err: *m
 }
 
 /// Nuke a whole vault folder (needs no keys; the app asks for the password first).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_nuke_vault(dir: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || Ok(nuke::nuke_vault(Path::new(unsafe { s(dir)? }))?))
 }
 
 /// Shred one file outside a vault (decrypted temporary copies).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_shred_file(path: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || Ok(nuke::shred_file(Path::new(unsafe { s(path)? }))?))
 }
 
 /// Shred a folder outside a vault, with everything in it.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_shred_dir(path: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || Ok(nuke::shred_dir(Path::new(unsafe { s(path)? }))?))
@@ -765,6 +840,8 @@ pub unsafe extern "C" fn fb_shred_dir(path: *const c_char, err: *mut *mut c_char
 // Password, recovery key, members
 
 /// Set a new password (and cost). Writes the config.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_change_password(
     v: *const FbVault,
@@ -782,6 +859,8 @@ pub unsafe extern "C" fn fb_change_password(
 }
 
 /// Check the password, then re-make its slot with a new cost. Writes the config.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_set_password_cost(
     v: *const FbVault,
@@ -799,6 +878,8 @@ pub unsafe extern "C" fn fb_set_password_cost(
 }
 
 /// 1 if `password` is this vault's password.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_check_password(v: *const FbVault, password: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -808,6 +889,8 @@ pub unsafe extern "C" fn fb_check_password(v: *const FbVault, password: *const c
 }
 
 /// A new recovery key for the same master key (files are not re-encrypted). Writes the config.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_reset_recovery_key(v: *const FbVault, key_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || {
@@ -819,6 +902,8 @@ pub unsafe extern "C" fn fb_reset_recovery_key(v: *const FbVault, key_out: *mut 
 }
 
 /// Give a teammate access (their public keys, base64). Writes the config. `id_out` gets their ID.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_add_member(
     v: *const FbVault,
@@ -858,6 +943,8 @@ fn reporter(cb: FbProgress, ctx: *mut c_void) -> impl FnMut(Progress) {
 /// Step 1: check the password and make the new keys (nothing is written). `new_password` may be
 /// null (keep it); `drop_member_id` may be null (or a member ID to remove). `recovery_key_out`
 /// gets the new recovery key when `new_recovery` is 1 (show it, then call `fb_rekey_run`).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_rekey_prepare(
     v: *const FbVault,
@@ -888,6 +975,8 @@ pub unsafe extern "C" fn fb_rekey_prepare(
 
 /// Step 2: re-encrypt everything with the new keys and commit. `new_vault` (from step 1) is
 /// consumed; on success `v` itself now holds the re-keyed vault.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_rekey_run(
     v: *const FbVault,
@@ -912,6 +1001,8 @@ pub unsafe extern "C" fn fb_rekey_run(
 }
 
 /// 1 if an interrupted re-key waits at `dir`.
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_rekey_pending(dir: *const c_char) -> i32 {
     unsafe { s(dir) }.map(|d| store::rekey_pending(Path::new(d)) as i32).unwrap_or(0)
@@ -919,6 +1010,8 @@ pub unsafe extern "C" fn fb_rekey_pending(dir: *const c_char) -> i32 {
 
 /// Finish an interrupted re-key with the password (or the recovery key) of the re-keyed vault.
 /// FB_BAD_CREDENTIALS means these are not its new credentials (perhaps the old password).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_rekey_resume(
     dir: *const c_char,
@@ -941,6 +1034,8 @@ pub unsafe extern "C" fn fb_rekey_resume(
 }
 
 /// Roll back an interrupted re-key (needs no keys).
+/// # Safety
+/// Follows the safety rules at the top of this file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_rekey_cancel(dir: *const c_char, err: *mut *mut c_char) -> FbStatus {
     guard(err, || Ok(store::rekey_cancel(Path::new(unsafe { s(dir)? }))?))

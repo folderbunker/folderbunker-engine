@@ -62,7 +62,7 @@ A format 1 config has neither.
 `FolderBunker v1 vault <vault_id> epoch <key_epoch> slot <kind>`, where `<kind>` is
 `password`, `recovery` or `member <id>`.
 
-3.4 Password slot: KEK = Argon2id v1.3 (password UTF-8 bytes, salt, m_kib, t, p, 32-byte output).
+3.4 Password slot: KEK = Argon2id v1.3 (password UTF-8 bytes in NFC, 3.4.6; salt, m_kib, t, p, 32-byte output).
 `sealed` = AES-256-GCM(KEK, random 12-byte nonce, master key, slot AAD), stored as nonce || ciphertext || tag.
 
 3.4.1 The cost (`m_kib`, `t`, `p`) is stored in the slot, so a vault always opens with the values it was made with,
@@ -89,6 +89,16 @@ computer (less `m_kib`, or equal `m_kib` and smaller `t`), the app re-makes the 
 a new salt and the stronger cost, and saves the config atomically. The master key is unchanged, so no file is
 re-encrypted. If this fails (for example not enough memory) the old slot is kept. A slot is never weakened
 automatically; going from Maximum back to Standard is an explicit setting that asks for the password.
+
+3.4.6 Unicode form (since engine 0.2.3). The same password can reach the engine as different UTF-8 bytes: "ü"
+as one precomposed character (NFC) or as "u" plus a combining mark (NFD), depending on the keyboard, the
+operating system, a password manager or copy and paste. A new or re-made password slot (create, password change,
+strengthening, re-key) uses the password in Unicode Normalization Form C (NFC). To unlock, an app tries the NFC
+form first, then the bytes as typed, then the NFD form, skipping forms that are identical, so a password in plain
+ASCII costs one Argon2id run. Slots made before this rule used the bytes as typed; the other forms keep them
+opening, and the next strengthening or password change re-makes them in NFC. This is not a format change: the slot
+fields are the same, and an older engine still opens a new slot when the password is typed in NFC, which is what
+nearly every keyboard produces.
 
 3.5 Hybrid wrap (recovery and members). For recipient keys (X, K):
 - fresh X25519 key pair (e, E); ss_x = X25519(e, X); reject all-zero ss_x.

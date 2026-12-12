@@ -16,7 +16,8 @@
 //!   fbvault rekey-cancel <vault-dir>             (roll back an interrupted re-key)
 //!
 //! The password is read from the FB_PASSWORD environment variable,
-//! or typed when asked.
+//! or typed when asked. To open a vault with its recovery key instead (a forgotten password),
+//! set FB_RECOVERY_KEY; every command that reads the vault then uses it.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -50,6 +51,9 @@ fn cost() -> KdfCost {
 }
 
 fn unlock(dir: &Path) -> Result<Vault> {
+    if let Ok(k) = std::env::var("FB_RECOVERY_KEY") {
+        return Vault::unlock_with_recovery_key(store::load_config(dir)?, &k);
+    }
     Vault::unlock_with_password(store::load_config(dir)?, &password())
 }
 
@@ -134,8 +138,19 @@ fn run(args: &[String]) -> Result<()> {
             let mut parts = Tree::split(arg(2)?);
             let name = parts.pop().ok_or_else(usage)?;
             let id = disk::resolve_dir(&dir, &t, &parts)?;
-            disk::read_file(&dir, &t, &id, name, BufWriter::new(File::create(arg(3)?)?))?;
-            println!("wrote {}", arg(3)?);
+            let out = PathBuf::from(arg(3)?);
+            let r = File::create(&out).map_err(Error::from).and_then(|f| {
+                let mut w = BufWriter::new(f);
+                disk::read_file(&dir, &t, &id, name, &mut w)?;
+                w.flush()?;
+                Ok(())
+            });
+            if let Err(e) = r {
+                // Don't leave the part read before the damage was found.
+                let _ = fs::remove_file(&out);
+                return Err(e);
+            }
+            println!("wrote {}", out.display());
         }
         "nuke" => {
             let mut parts = Tree::split(arg(2)?);
