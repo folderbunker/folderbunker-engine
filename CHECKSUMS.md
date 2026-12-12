@@ -6,13 +6,13 @@
 
 | File | Version | SHA-256 |
 |---|---|---|
-| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.10 (signed and notarized) | `151ca285b4c30608994ab0c0d0197b8d3231a3d60377d70fe6fbd71a89063b22` |
-| FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.6 (signed) | `f67b3917943857033673410eb388efbf388e83190dbe2563fba7ae75def298ce` |
+| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.11 (signed and notarized) | `60ef046d235a05bc28cfa08cff05c588bb737c809399d1b3076cf623f5ac90c3` |
+| FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.7 (signed) | `b02382fb26474322113006554e5296196d6117e5c7d303d69293cb616bd71a8c` |
 
 3. How to check a download:
    - Mac, in Terminal: `shasum -a 256 ~/Downloads/FolderBunker.dmg`
    - Windows, in PowerShell: `Get-FileHash $HOME\Downloads\FolderBunker.exe -Algorithm SHA256`
 
-4. Both apps use this engine and vault format 2 (Windows 0.3.6 is built on engine 0.2.1, which adds the seekable reader used by the video player; Mac 0.2.10 is built on engine 0.2.2, which adds big files in pieces with progress and Cancel). The apps' user interfaces are not part of this repository. The Mac app is signed with the Apple Developer ID "Developer ID Application: Alper Nese (LJ579PJY74)" and notarized by Apple; on a Mac you can check this with `spctl -a -vvv -t open --context context:primary-signature ~/Downloads/FolderBunker.dmg`. The Windows app is signed by "Alper Nese" through Microsoft Artifact Signing; on Windows, right-click FolderBunker.exe, choose Properties, then Digital Signatures to see it. Download both only from folderbunker.com.
+4. Both apps use this engine and vault format 2. Windows 0.3.7 and Mac 0.2.11 are built on engine 0.2.3, which opens a password with letters such as ü or ş however it was typed or pasted (VAULT_FORMAT.md 3.4.6). The apps' user interfaces are not part of this repository. The Mac app is signed with the Apple Developer ID "Developer ID Application: Alper Nese (LJ579PJY74)" and notarized by Apple; on a Mac you can check this with `spctl -a -vvv -t open --context context:primary-signature ~/Downloads/FolderBunker.dmg`. The Windows app is signed by "Alper Nese" through Microsoft Artifact Signing; on Windows, right-click FolderBunker.exe, choose Properties, then Digital Signatures to see it. Download both only from folderbunker.com.
 
 5. This file is updated with every new app download. Its Git history keeps the checksums of earlier versions.
