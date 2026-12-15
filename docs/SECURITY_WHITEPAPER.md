@@ -287,7 +287,7 @@ The trade-off is convenience: you type the password each time you unlock. Versio
 
 **11.2** On Mac, the app calls the same Rust engine through a C interface (`ffi/include/folderbunker.h`), built as a universal library for Apple silicon and Intel Macs. The Mac app is built the same way, as one universal app (Mac 0.2.7 and later); it is tested on Apple silicon, and Intel support is a preview. Apple CryptoKit is still used only to read vaults from the early preview format. Both apps must pass every shared test vault.
 
-**11.3** The engine's source code, the vault format specification and the test vaults are published under the GNU GPL v3 or later at <https://github.com/alpernesew-droid/folderbunker-engine>, so anyone can read, build and test them. The apps' user interfaces are separate.
+**11.3** The engine's source code, the vault format specification and the test vaults are published under the GNU GPL v3 or later at <https://github.com/folderbunker/folderbunker-engine>, so anyone can read, build and test them. The apps' user interfaces are separate.
 
 **11.4** **Fuzz testing.** Every parser that reads bytes an attacker could place in a vault folder (the settings file, folder manifests, the state file, encrypted names, recovery keys) and the file decryption code have fuzz tests (`cargo-fuzz`, `fuzz/` in the engine repository), which run on every change. The first run found one case where a manifest could be encoded in two ways; manifests must now be in exactly one canonical form.
 
