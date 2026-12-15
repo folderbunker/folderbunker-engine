@@ -4,7 +4,7 @@ version = "0.2.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "FolderBunker encryption engine: vault format, hybrid X25519 + ML-KEM-1024 key wrapping, encrypted names and files"
-repository = "https://github.com/alpernesew-droid/folderbunker-engine"
+repository = "https://github.com/folderbunker/folderbunker-engine"
 readme = "README.md"
 exclude = ["ffi/target", "fuzz/target"]
 

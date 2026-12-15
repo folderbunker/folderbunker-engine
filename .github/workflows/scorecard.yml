@@ -1,6 +1,6 @@
 name: OpenSSF Scorecard
 
-# Free public security score: https://scorecard.dev/viewer/?uri=github.com/alpernesew-droid/folderbunker-engine
+# Free public security score: https://scorecard.dev/viewer/?uri=github.com/folderbunker/folderbunker-engine
 on:
   branch_protection_rule:
   push:
