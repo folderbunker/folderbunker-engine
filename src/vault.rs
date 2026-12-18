@@ -128,6 +128,13 @@ pub struct KdfCost {
 /// tampered config can't ask for an absurd amount (VAULT_FORMAT.md 3.4.3).
 pub const MAX_M_KIB: u32 = 4 * 1024 * 1024;
 
+/// Most passes a password slot may ask for, and most lanes. Every preset uses 2 to 4 passes.
+pub const MAX_T: u32 = 16;
+pub const MAX_P: u32 = 16;
+/// Most total work (memory x passes, in KiB) a slot may ask for: four times the Maximum preset.
+/// A crafted settings file could otherwise ask for years of hashing and hang whoever opens it.
+pub const MAX_WORK_KIB: u64 = 4 * 2 * 1024 * 1024 * 2;
+
 impl KdfCost {
     /// "Standard" (the default for new vaults): 1 GiB, 2 passes, 4 lanes.
     pub const STANDARD: KdfCost = KdfCost { m_kib: 1024 * 1024, t: 2, p: 4 };
@@ -216,6 +223,12 @@ fn password_kek(password: &str, salt: &[u8], cost: KdfCost) -> Result<Zeroizing<
     if cost.m_kib > MAX_M_KIB {
         return Err(Error::Invalid(format!("password memory cost {} KiB is above the 4 GiB limit", cost.m_kib)));
     }
+    if cost.t > MAX_T || cost.p > MAX_P || cost.m_kib as u64 * cost.t as u64 > MAX_WORK_KIB {
+        return Err(Error::Invalid(format!(
+            "password cost ({} KiB, {} passes, {} lanes) is above the limit this app will run",
+            cost.m_kib, cost.t, cost.p
+        )));
+    }
     let params = Params::new(cost.m_kib, cost.t, cost.p, Some(32))
         .map_err(|e| Error::Invalid(format!("argon2 params: {e}")))?;
     // Ask for the memory ourselves, so a computer that can't spare it gets a clear
@@ -238,9 +251,25 @@ fn password_kek(password: &str, salt: &[u8], cost: KdfCost) -> Result<Zeroizing<
     Ok(out)
 }
 
+/// Fewest characters (Unicode scalar values, after NFC) a NEW password may have. Every
+/// FolderBunker app asks for at least this many; the engine refuses shorter ones too, so a tool
+/// built on it can't make a weak vault. Opening a vault never checks this, so older vaults made
+/// with shorter passwords still open (VAULT_FORMAT.md 3.4.7).
+pub const MIN_PASSWORD_CHARS: usize = 10;
+
+/// Refuse a new password shorter than [`MIN_PASSWORD_CHARS`].
+pub fn check_new_password(password: &str) -> Result<()> {
+    if password_nfc(password).chars().count() < MIN_PASSWORD_CHARS {
+        return Err(Error::WeakPassword(MIN_PASSWORD_CHARS));
+    }
+    Ok(())
+}
+
 impl Vault {
-    /// Make a new vault protected by `password`. Returns the recovery key too.
+    /// Make a new vault protected by `password` (at least [`MIN_PASSWORD_CHARS`] characters).
+    /// Returns the recovery key too.
     pub fn create(password: &str, cost: KdfCost) -> Result<Created> {
+        check_new_password(password)?;
         let master = Zeroizing::new(random::<32>());
         let recovery_seed = Zeroizing::new(random::<32>());
         let recovery = Identity::from_seed(*recovery_seed);
@@ -573,6 +602,9 @@ impl Vault {
         drop_member: Option<&str>,
     ) -> Result<(Vault, Option<Zeroizing<String>>)> {
         self.check_password(password)?;
+        if let Some(p) = new_password {
+            check_new_password(p)?;
+        }
         let new_master = Zeroizing::new(random::<32>());
         let epoch = self.config.key_epoch + 1;
         let vid = self.config.vault_id.clone();
@@ -637,7 +669,7 @@ impl Vault {
         self.config.password.as_ref().map(|s| KdfCost { m_kib: s.m_kib, t: s.t, p: s.p })
     }
 
-    /// True if the password slot is weaker than `wanted` (VAULT_FORMAT.md 3.4.5).
+    /// True if the password slot is weaker than `wanted` (VAULT_FORMAT.md 3.4.7).
     pub fn password_weaker_than(&self, wanted: &KdfCost) -> bool {
         self.password_cost().is_some_and(|c| c.weaker_than(wanted))
     }
@@ -646,10 +678,22 @@ impl Vault {
     /// master key, so no file needs re-encrypting). Checks the password first.
     pub fn set_password_cost(&mut self, password: &str, cost: KdfCost) -> Result<()> {
         self.check_password(password)?;
-        self.change_password(password, cost)
+        // Same password: allowed even if shorter than today's minimum (an older vault).
+        self.config.password = Some(Self::make_password_slot(&self.config, &self.master, password, cost)?);
+        Ok(())
     }
 
+    /// Re-make the password slot for the SAME password with another cost, right after it unlocked the vault
+    /// (strengthening at unlock, or a Protection level chosen in Settings). No length check, so a vault made
+    /// before the 10-character rule keeps working; no second Argon2id run to re-check the password.
+    pub fn reslot_same_password(&mut self, password: &str, cost: KdfCost) -> Result<()> {
+        self.config.password = Some(Self::make_password_slot(&self.config, &self.master, password, cost)?);
+        Ok(())
+    }
+
+    /// Replace the password slot. A new password needs at least [`MIN_PASSWORD_CHARS`] characters.
     pub fn change_password(&mut self, new_password: &str, cost: KdfCost) -> Result<()> {
+        check_new_password(new_password)?;
         self.config.password = Some(Self::make_password_slot(&self.config, &self.master, new_password, cost)?);
         Ok(())
     }
@@ -771,9 +815,114 @@ mod tests {
 
     const FAST: KdfCost = KdfCost { m_kib: 1024, t: 1, p: 1 };
 
+    #[test]
+    fn new_passwords_need_ten_characters_but_old_short_ones_still_open() {
+        // Refused for a new vault, a password change and a re-key with a new password.
+        assert!(matches!(Vault::create("1234", FAST), Err(Error::WeakPassword(10))));
+        assert!(matches!(Vault::create("123456789", FAST), Err(Error::WeakPassword(10))));
+        let mut v = Vault::create("1234567890", FAST).unwrap().vault;
+        assert!(matches!(v.change_password("short", FAST), Err(Error::WeakPassword(10))));
+        assert!(matches!(v.rekeyed("1234567890", Some("short"), FAST, false), Err(Error::WeakPassword(10))));
+        // Counted in characters, not bytes: ten letters with accents are enough.
+        assert!(Vault::create("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", FAST).is_ok());
+        // A vault made before the rule, with a 4-digit password, still opens, and its cost can still change.
+        let slot = Vault::make_password_slot(&v.config, &v.master, "1234", FAST).unwrap();
+        v.config.password = Some(slot);
+        let saved = |v: &Vault| serde_json::from_str::<VaultConfig>(&v.to_json().unwrap()).unwrap();
+        let mut old = Vault::unlock_with_password(saved(&v), "1234").unwrap();
+        old.set_password_cost("1234", KdfCost { m_kib: 2048, t: 1, p: 1 }).unwrap();
+        assert!(Vault::unlock_with_password(saved(&old), "1234").is_ok());
+    }
+
     // "Gökyüzü şifresi" with precomposed letters (NFC) and with base letters plus combining marks (NFD).
     const PW_NFC: &str = "G\u{f6}ky\u{fc}z\u{fc} \u{15f}ifresi";
     const PW_NFD: &str = "Go\u{308}kyu\u{308}zu\u{308} s\u{327}ifresi";
+
+    #[test]
+    fn reset_recovery_key_gives_a_working_key_and_retires_the_old_one() {
+        let c = Vault::create("pw-long-enough", FAST).unwrap();
+        let old = c.recovery_key.clone();
+        let mut v = c.vault;
+        let new = v.reset_recovery_key().unwrap();
+        assert_ne!(new.as_str(), old.as_str());
+        let cfg = parse_config(&v.to_json().unwrap()).unwrap();
+        let opened = Vault::unlock_with_recovery_key(cfg.clone(), &new).unwrap();
+        assert_eq!(opened.master.as_slice(), v.master.as_slice());
+        assert!(Vault::unlock_with_recovery_key(cfg.clone(), &old).is_err());
+        assert!(Vault::unlock_with_password(cfg, "pw-long-enough").is_ok());
+    }
+
+    #[test]
+    fn mac_compare_does_not_let_differences_cancel() {
+        assert!(subtle_eq(b"same", b"same"));
+        // Two bytes that differ in the same bit must not cancel each other out.
+        assert!(!subtle_eq(&[1, 1], &[0, 0]));
+        assert!(!subtle_eq(&[0, 0, 0, 1], &[0, 0, 0, 0]));
+        assert!(!subtle_eq(b"short", b"shorter"));
+    }
+
+    #[test]
+    fn recovery_key_whose_text_starts_with_fb() {
+        // 0x28 0x40 ... encodes to "FB..." in base32; the "FB" must not be taken for the prefix.
+        let mut seed = [7u8; 32];
+        seed[0] = 0x28;
+        seed[1] = 0x40;
+        let text = encode_recovery_key(&seed);
+        assert!(text.starts_with("FB-FB"), "{text}");
+        assert_eq!(decode_recovery_key(&text).unwrap(), seed);
+        assert_eq!(decode_recovery_key(&text[3..]).unwrap(), seed);
+    }
+
+    #[test]
+    fn kdf_cost_order_and_limits() {
+        let (l, s, m) = (KdfCost::LEGACY, KdfCost::STANDARD, KdfCost::MAXIMUM);
+        assert!(l.weaker_than(&s) && s.weaker_than(&m) && l.weaker_than(&m));
+        assert!(!s.weaker_than(&l) && !m.weaker_than(&s) && !s.weaker_than(&s));
+        // Same memory, fewer passes is weaker; same memory, more passes is not.
+        let s1 = KdfCost { t: 1, ..s };
+        assert!(s1.weaker_than(&s) && !s.weaker_than(&s1));
+        // More memory with fewer passes is not weaker.
+        assert!(!KdfCost { m_kib: m.m_kib, t: 1, p: 4 }.weaker_than(&s));
+        assert_eq!(MAX_M_KIB, 4_194_304);
+        assert_eq!(s.memory_bytes(), 1 << 30);
+        assert_eq!(m.memory_bytes(), 2 << 30);
+        // One KiB over the 4 GiB limit is refused before any memory is asked for.
+        let over = KdfCost { m_kib: MAX_M_KIB + 1, t: 1, p: 1 };
+        assert!(matches!(password_kek("pw-long-enough", &[0u8; 16], over), Err(Error::Invalid(_))));
+        // So are absurd pass counts, lane counts and total work (a crafted vault must not hang the app).
+        for bad in [
+            KdfCost { m_kib: 1024, t: MAX_T + 1, p: 1 },
+            KdfCost { m_kib: 1024, t: u32::MAX, p: 1 },
+            KdfCost { m_kib: 1024, t: 1, p: MAX_P + 1 },
+            KdfCost { m_kib: MAX_M_KIB, t: 9, p: 4 },
+        ] {
+            assert!(matches!(password_kek("pw-long-enough", &[0u8; 16], bad), Err(Error::Invalid(_))), "{bad:?}");
+        }
+        // Every preset stays inside the limits.
+        for ok in [KdfCost::LEGACY, KdfCost::STANDARD, KdfCost::MAXIMUM] {
+            assert!(ok.t <= MAX_T && ok.p <= MAX_P && ok.m_kib as u64 * ok.t as u64 <= MAX_WORK_KIB);
+        }
+    }
+
+    #[test]
+    fn canonical_json_arrays_and_objects() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"b":[1, 2 ,3],"a":{"y":[],"x":"\u00e9"}}"#).unwrap();
+        let mut out = String::new();
+        canonical(&v, &mut out);
+        assert_eq!(out, "{\"a\":{\"x\":\"\u{e9}\",\"y\":[]},\"b\":[1,2,3]}");
+    }
+
+    #[test]
+    fn going_back_to_format_1_drops_mac_and_prev() {
+        let mut v = Vault::create("pw-long-enough", FAST).unwrap().vault;
+        assert_eq!(v.format(), 2);
+        v.config.mac = Some("m".into());
+        v.config.prev = Some("x".into());
+        v.set_format(2);
+        assert!(v.config.mac.is_some() && v.config.prev.is_some());
+        v.set_format(1);
+        assert!(v.config.mac.is_none() && v.config.prev.is_none());
+    }
 
     #[test]
     fn password_opens_in_any_unicode_form() {
@@ -842,7 +991,7 @@ mod tests {
 
     #[test]
     fn members_and_removal() {
-        let mut v = Vault::create("pw", FAST).unwrap().vault;
+        let mut v = Vault::create("pw-long-enough", FAST).unwrap().vault;
         let alice = Identity::generate();
         let bob = Identity::generate();
         v.add_member("Alice", alice.public().clone()).unwrap();
@@ -850,37 +999,37 @@ mod tests {
         let old_json = v.to_json().unwrap();
         assert!(Vault::unlock_as_member(parse_config(&old_json).unwrap(), &bob).is_ok());
 
-        let rot = v.remove_member(&bob_id, Some("pw"), FAST).unwrap();
+        let rot = v.remove_member(&bob_id, Some("pw-long-enough"), FAST).unwrap();
         assert_ne!(*rot.old_content_key, v.content_key());
         let json = v.to_json().unwrap();
         assert!(Vault::unlock_as_member(parse_config(&json).unwrap(), &bob).is_err());
         let a = Vault::unlock_as_member(parse_config(&json).unwrap(), &alice).unwrap();
         assert_eq!(a.content_key(), v.content_key());
-        assert!(Vault::unlock_with_password(parse_config(&json).unwrap(), "pw").is_ok());
+        assert!(Vault::unlock_with_password(parse_config(&json).unwrap(), "pw-long-enough").is_ok());
     }
 
     #[test]
     fn newer_format_refused() {
-        let c = Vault::create("pw", FAST).unwrap();
+        let c = Vault::create("pw-long-enough", FAST).unwrap();
         let mut cfg = c.vault.config.clone();
         cfg.format = 99;
-        assert!(matches!(Vault::unlock_with_password(cfg, "pw"), Err(Error::UnsupportedVersion(99))));
+        assert!(matches!(Vault::unlock_with_password(cfg, "pw-long-enough"), Err(Error::UnsupportedVersion(99))));
     }
 
     #[test]
     fn strengthen_password_cost() {
         let weak = KdfCost { m_kib: 1024, t: 1, p: 1 };
         let strong = KdfCost { m_kib: 2048, t: 1, p: 1 };
-        let mut v = Vault::create("pw", weak).unwrap().vault;
+        let mut v = Vault::create("pw-long-enough", weak).unwrap().vault;
         let key = v.content_key();
         assert!(v.password_weaker_than(&strong));
         assert!(!v.password_weaker_than(&weak));
         assert!(matches!(v.set_password_cost("wrong", strong), Err(Error::BadCredentials)));
-        v.set_password_cost("pw", strong).unwrap();
+        v.set_password_cost("pw-long-enough", strong).unwrap();
         assert_eq!(v.password_cost(), Some(strong));
         let json = v.to_json().unwrap();
         assert!(json.contains("\"m_kib\": 2048"));
-        let again = Vault::unlock_with_password(parse_config(&json).unwrap(), "pw").unwrap();
+        let again = Vault::unlock_with_password(parse_config(&json).unwrap(), "pw-long-enough").unwrap();
         assert_eq!(again.content_key(), key);
     }
 
@@ -898,10 +1047,10 @@ mod tests {
 
     #[test]
     fn absurd_memory_refused() {
-        let c = Vault::create("pw", FAST).unwrap();
+        let c = Vault::create("pw-long-enough", FAST).unwrap();
         let mut cfg = c.vault.config.clone();
         cfg.password.as_mut().unwrap().m_kib = u32::MAX;
-        assert!(matches!(Vault::unlock_with_password(cfg, "pw"), Err(Error::Invalid(_))));
+        assert!(matches!(Vault::unlock_with_password(cfg, "pw-long-enough"), Err(Error::Invalid(_))));
     }
 
     #[test]

@@ -10,6 +10,9 @@ pub enum Error {
     Tampered,
     #[error("this vault uses format version {0}; please update FolderBunker")]
     UnsupportedVersion(u32),
+    /// A new password is shorter than the minimum (VAULT_FORMAT.md 3.4.7).
+    #[error("the new password needs at least {0} characters")]
+    WeakPassword(usize),
     #[error("invalid vault data: {0}")]
     Invalid(String),
     /// Argon2id could not get the memory it needs (VAULT_FORMAT.md 3.4.4).

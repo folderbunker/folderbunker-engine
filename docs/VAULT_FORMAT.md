@@ -100,6 +100,11 @@ opening, and the next strengthening or password change re-makes them in NFC. Thi
 fields are the same, and an older engine still opens a new slot when the password is typed in NFC, which is what
 nearly every keyboard produces.
 
+3.4.7 Minimum length (since engine 0.2.4). A new password (create, password change, re-key with a new password)
+must have at least 10 characters, counted as Unicode scalar values after NFC; the engine refuses a shorter one with
+`WeakPassword`. Unlocking and re-making a slot with the same password (strengthening, re-key keeping the password)
+never check the length, so vaults made earlier with shorter passwords keep opening.
+
 3.5 Hybrid wrap (recovery and members). For recipient keys (X, K):
 - fresh X25519 key pair (e, E); ss_x = X25519(e, X); reject all-zero ss_x.
 - (ct, ss_k) = ML-KEM-1024.Encaps(K)  (FIPS 203).

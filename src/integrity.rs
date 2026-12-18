@@ -33,7 +33,8 @@ const AAD_MANIFEST: &[u8] = b"FolderBunker v2 manifest ";
 const AAD_STATE: &[u8] = b"FolderBunker v2 state ";
 
 /// What a `Tree` needs to keep manifests: the manifest key and which vault and epoch they belong to.
-#[derive(Clone)]
+/// The key is wiped from memory when dropped.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct Integrity {
     pub key: [u8; 32],
     pub vault_id: String,
@@ -478,7 +479,7 @@ pub fn reseal_all(root: &Path, t: &Tree, min_counter: u64) -> Result<State> {
     let i = integrity(t)?.clone();
     let digest = rebuild_tree(root, t, &ROOT_DIR_ID, None)?;
     let old = load_state(root, t).map(|s| s.counter).unwrap_or(0);
-    let s = State { vault_id: i.vault_id, epoch: i.epoch, counter: old.max(min_counter) + 1, root: digest };
+    let s = State { vault_id: i.vault_id.clone(), epoch: i.epoch, counter: old.max(min_counter) + 1, root: digest };
     save_state(root, t, &s)?;
     Ok(s)
 }
@@ -555,11 +556,11 @@ pub fn check(root: &Path, t: &Tree) -> Result<Report> {
             r.issues.push(Issue { kind: IssueKind::Changed, path: String::new(), is_folder: true });
         }
     }
-    check_folder(root, t, &top, "", &mut r)?;
+    check_folder(root, t, &top, "", &mut r, 0)?;
     Ok(r)
 }
 
-fn check_folder(root: &Path, t: &Tree, m: &Manifest, path: &str, r: &mut Report) -> Result<()> {
+fn check_folder(root: &Path, t: &Tree, m: &Manifest, path: &str, r: &mut Report, depth: usize) -> Result<()> {
     let id = m.folder;
     let storage = root.join(t.storage_path(&id));
     let mut on_disk: BTreeMap<String, bool> = BTreeMap::new();
@@ -587,12 +588,17 @@ fn check_folder(root: &Path, t: &Tree, m: &Manifest, path: &str, r: &mut Report)
                     r.issues.push(Issue { kind: IssueKind::Changed, path: p, is_folder });
                     continue;
                 }
+                if depth >= crate::tree::MAX_FOLDER_DEPTH {
+                    // A crafted vault nested deeper than any real one: report it, don't walk it.
+                    r.issues.push(Issue { kind: IssueKind::ManifestDamaged, path: p, is_folder });
+                    continue;
+                }
                 match load_manifest(root, t, &child) {
                     Ok(cm) => {
                         if cm.digest() != e.fingerprint || cm.parent != Some(id) {
                             r.issues.push(Issue { kind: IssueKind::Changed, path: p.clone(), is_folder });
                         }
-                        check_folder(root, t, &cm, &p, r)?;
+                        check_folder(root, t, &cm, &p, r, depth + 1)?;
                     }
                     Err(Error::Io(e)) => return Err(Error::Io(e)),
                     Err(_) => r.issues.push(Issue { kind: IssueKind::ManifestDamaged, path: p, is_folder }),
@@ -643,7 +649,8 @@ mod tests {
         let i = Integrity { key: [1u8; 32], vault_id: "abc".into(), epoch: 2 };
         let s = State { vault_id: "abc".into(), epoch: 2, counter: 7, root: [3u8; 32] };
         assert_eq!(State::open(&i, &s.seal(&i.key)).unwrap(), s);
-        let other = Integrity { epoch: 3, ..i.clone() };
+        let mut other = i.clone();
+        other.epoch = 3;
         assert!(State::open(&other, &s.seal(&i.key)).is_err());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "folderbunker-core"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "FolderBunker encryption engine: vault format, hybrid X25519 + ML-KEM-1024 key wrapping, encrypted names and files"
@@ -24,3 +24,6 @@ thiserror = "2"
 unicode-normalization = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
+# fbvault only: read typed passwords with the terminal echo off.
+rpassword = "7"
+

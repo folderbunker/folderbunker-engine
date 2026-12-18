@@ -41,7 +41,7 @@ fn unlock(dir: &Path, pw: &str) -> Vault {
 /// A vault with: a.txt, b.txt, Docs/ (c.txt, Sub/ (d.txt)).
 fn sample(tmp: &Tmp) -> Vault {
     let dir = tmp.vault();
-    let mut v = store::create(&dir, "pw", FAST).unwrap().vault;
+    let mut v = store::create(&dir, "pw-long-enough", FAST).unwrap().vault;
     let l = tmp.local();
     let t = store::tree_for(&v, Some(&l));
     disk::write_file(&dir, &t, &ROOT_DIR_ID, "a.txt", &b"alpha"[..], false).unwrap();
@@ -199,12 +199,12 @@ fn tampered_config_is_refused_and_restorable() {
     let _ = sample(&tmp);
     let good = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
     // Swap the recovery public key for someone else's.
-    let other = Vault::create("x", FAST).unwrap().vault;
+    let other = Vault::create("x-long-enough", FAST).unwrap().vault;
     let mut cfg = parse_config(&good).unwrap();
     cfg.recovery.public = other.config.recovery.public.clone();
     fs::write(dir.join(CONFIG_FILE), serde_json::to_string(&cfg).unwrap()).unwrap();
     assert!(matches!(
-        Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw"),
+        Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw-long-enough"),
         Err(Error::ConfigTampered)
     ));
     // Dropping the MAC (pretending to be format 1) does not help either: format stays 2 or the MAC is checked.
@@ -212,7 +212,7 @@ fn tampered_config_is_refused_and_restorable() {
     cfg.mac = None;
     fs::write(dir.join(CONFIG_FILE), serde_json::to_string(&cfg).unwrap()).unwrap();
     assert!(matches!(
-        Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw"),
+        Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw-long-enough"),
         Err(Error::ConfigTampered)
     ));
     // Rewriting it as format 1 (no MAC) is caught: the state file is still there.
@@ -220,7 +220,7 @@ fn tampered_config_is_refused_and_restorable() {
     cfg.format = 1;
     cfg.mac = None;
     fs::write(dir.join(CONFIG_FILE), serde_json::to_string(&cfg).unwrap()).unwrap();
-    let mut v1 = Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw").unwrap();
+    let mut v1 = Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw-long-enough").unwrap();
     assert!(matches!(store::check(&dir, &mut v1, Some(&tmp.local())), Err(Error::ConfigTampered)));
     // ...and also when the state file is deleted too, because this computer knows it as format 2.
     fs::remove_file(dir.join(STATE_FILE)).unwrap();
@@ -230,7 +230,7 @@ fn tampered_config_is_refused_and_restorable() {
     cfg.password = None;
     fs::write(dir.join(CONFIG_FILE), serde_json::to_string(&cfg).unwrap()).unwrap();
     assert!(store::restore_config_backup(&dir, &tmp.local()).unwrap());
-    let _ = unlock(&dir, "pw");
+    let _ = unlock(&dir, "pw-long-enough");
     assert!(dir.join(format!("{CONFIG_FILE}.damaged")).is_file());
 }
 
@@ -239,12 +239,12 @@ fn password_change_keeps_mac_valid() {
     let tmp = Tmp::new("pwchange");
     let dir = tmp.vault();
     let mut v = sample(&tmp);
-    v.change_password("new", FAST).unwrap();
+    v.change_password("new-password", FAST).unwrap();
     store::save_config(&dir, &v).unwrap();
-    let mut v = unlock(&dir, "new");
-    v.set_password_cost("new", KdfCost { m_kib: 2048, t: 1, p: 1 }).unwrap();
+    let mut v = unlock(&dir, "new-password");
+    v.set_password_cost("new-password", KdfCost { m_kib: 2048, t: 1, p: 1 }).unwrap();
     store::save_config(&dir, &v).unwrap();
-    let _ = unlock(&dir, "new");
+    let _ = unlock(&dir, "new-password");
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn moves_renames_deletes_and_nuke_stay_consistent() {
 
 fn v1_vault(tmp: &Tmp) -> Vault {
     let dir = tmp.vault();
-    let mut v = store::create(&dir, "pw", FAST).unwrap().vault;
+    let mut v = store::create(&dir, "pw-long-enough", FAST).unwrap().vault;
     // Turn it into a format 1 vault, as a 0.x app would have made it.
     store::downgrade(&dir, &mut v, None).unwrap();
     let t = v.tree();
@@ -314,12 +314,12 @@ fn upgrade_and_undo() {
     // File bytes are unchanged; only manifests, the state file and the config were added or changed.
     assert_eq!(fs::read(enc_path(&dir, &v, &["Docs"], "c.txt")).unwrap(), before);
     assert!(dir.join(format!("{CONFIG_FILE}.v1")).is_file());
-    let mut v = unlock(&dir, "pw");
+    let mut v = unlock(&dir, "pw-long-enough");
     assert_eq!(v.format(), 2);
     assert!(store::check(&dir, &mut v, Some(&tmp.local())).unwrap().is_clean());
     // Undo.
     store::downgrade(&dir, &mut v, Some(&tmp.local())).unwrap();
-    let v = unlock(&dir, "pw");
+    let v = unlock(&dir, "pw-long-enough");
     assert_eq!(v.format(), 1);
     assert!(!dir.join(STATE_FILE).exists());
     let t = v.tree();
@@ -334,16 +334,16 @@ fn upgrade_again_after_going_back_is_not_a_rollback() {
     let dir = tmp.vault();
     let mut v = v1_vault(&tmp);
     store::upgrade(&dir, &mut v, Some(&tmp.local())).unwrap();
-    let mut v = unlock(&dir, "pw");
+    let mut v = unlock(&dir, "pw-long-enough");
     let t = store::tree_for(&v, Some(&tmp.local()));
     for i in 0..3 {
         disk::write_file(&dir, &t, &ROOT_DIR_ID, &format!("n{i}.txt"), &b"x"[..], true).unwrap();
     }
     assert!(store::check(&dir, &mut v, Some(&tmp.local())).unwrap().is_clean());
     store::downgrade(&dir, &mut v, Some(&tmp.local())).unwrap();
-    let mut v = unlock(&dir, "pw");
+    let mut v = unlock(&dir, "pw-long-enough");
     store::upgrade(&dir, &mut v, Some(&tmp.local())).unwrap();
-    let mut v = unlock(&dir, "pw");
+    let mut v = unlock(&dir, "pw-long-enough");
     let c = store::check(&dir, &mut v, Some(&tmp.local())).unwrap();
     assert!(c.rolled_back_from.is_none(), "{:?}", c.rolled_back_from);
     assert!(c.is_clean());
@@ -360,7 +360,7 @@ fn upgrade_refuses_a_damaged_vault() {
     fs::write(&p, b).unwrap();
     assert!(matches!(store::upgrade(&dir, &mut v, None), Err(Error::Integrity(_))));
     assert_eq!(v.format(), 1);
-    assert_eq!(unlock(&dir, "pw").format(), 1);
+    assert_eq!(unlock(&dir, "pw-long-enough").format(), 1);
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn rekey_with_new_password_and_recovery_key() {
     let mut v = sample(&tmp);
     let before = all_files(&dir, &v);
     let old_json = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
-    let (new, rk) = v.rekeyed("pw", Some("pw2"), FAST, true).unwrap();
+    let (new, rk) = v.rekeyed("pw-long-enough", Some("pw2-long-enough"), FAST, true).unwrap();
     let rk = rk.unwrap();
     let mut seen = vec![];
     let new = store::rekey(&dir, &mut v, new, Some(&tmp.local()), &mut |p: Progress| seen.push(p.done)).unwrap();
@@ -427,14 +427,14 @@ fn rekey_with_new_password_and_recovery_key() {
     for leftover in ["d.next", "d.old", "rekey.lock", "vault.fbk.json.next", "vault.fbs.next"] {
         assert!(!dir.join(leftover).exists(), "{leftover}");
     }
-    let mut v2 = unlock(&dir, "pw2");
+    let mut v2 = unlock(&dir, "pw2-long-enough");
     assert!(store::check(&dir, &mut v2, Some(&tmp.local())).unwrap().is_clean());
     assert_eq!(all_files(&dir, &v2), before);
     // The new recovery key opens it; the old password and the old config do not open the new data.
     let r = Vault::unlock_with_recovery_key(store::load_config(&dir).unwrap(), &rk).unwrap();
     assert_eq!(r.content_key(), v2.content_key());
-    assert!(Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw").is_err());
-    let old = Vault::unlock_with_password(parse_config(&old_json).unwrap(), "pw").unwrap();
+    assert!(Vault::unlock_with_password(store::load_config(&dir).unwrap(), "pw-long-enough").is_err());
+    let old = Vault::unlock_with_password(parse_config(&old_json).unwrap(), "pw-long-enough").unwrap();
     assert_ne!(old.content_key(), v2.content_key());
 }
 
@@ -443,10 +443,10 @@ fn rekey_keeps_recovery_key_when_asked() {
     let _one_at_a_time = rekey_lock();
     let tmp = Tmp::new("rekeykeep");
     let dir = tmp.vault();
-    let c = store::create(&dir, "pw", FAST).unwrap();
+    let c = store::create(&dir, "pw-long-enough", FAST).unwrap();
     let rk = c.recovery_key.clone();
     let mut v = c.vault;
-    let (new, none) = v.rekeyed("pw", None, FAST, false).unwrap();
+    let (new, none) = v.rekeyed("pw-long-enough", None, FAST, false).unwrap();
     assert!(none.is_none());
     store::rekey(&dir, &mut v, new, None, &mut |_| {}).unwrap();
     let r = Vault::unlock_with_recovery_key(store::load_config(&dir).unwrap(), &rk).unwrap();
@@ -467,7 +467,7 @@ fn interrupted_rekey_resumes() {
     let dir = tmp.vault();
     let mut v = sample(&tmp);
     let before = all_files(&dir, &v);
-    let (new, _) = v.rekeyed("pw", Some("pw2"), FAST, true).unwrap();
+    let (new, _) = v.rekeyed("pw-long-enough", Some("pw2-long-enough"), FAST, true).unwrap();
     // Stop after the second file, as if the computer lost power.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         store::rekey(&dir, &mut v, new, None, &mut |p: Progress| {
@@ -480,14 +480,14 @@ fn interrupted_rekey_resumes() {
     assert!(store::rekey_pending(&dir));
     assert!(store::rekey_in_progress(&dir));
     // The old vault still opens (read-only for the app), and the pending re-key blocks the check.
-    let mut old = unlock(&dir, "pw");
+    let mut old = unlock(&dir, "pw-long-enough");
     assert!(matches!(store::check(&dir, &mut old, None), Err(Error::RekeyPending)));
     // Resume with the new password.
-    let new = store::rekey_unlock(&dir, Some("pw2"), None).unwrap();
+    let new = store::rekey_unlock(&dir, Some("pw2-long-enough"), None).unwrap();
     let mut done = vec![];
     store::rekey_resume(&dir, new, None, &mut |p: Progress| done.push(p.done)).unwrap();
     assert!(!store::rekey_in_progress(&dir));
-    let mut v2 = unlock(&dir, "pw2");
+    let mut v2 = unlock(&dir, "pw2-long-enough");
     assert!(store::check(&dir, &mut v2, None).unwrap().is_clean());
     assert_eq!(all_files(&dir, &v2), before);
 }
@@ -499,7 +499,7 @@ fn interrupted_rekey_can_be_cancelled() {
     let dir = tmp.vault();
     let mut v = sample(&tmp);
     let before = all_files(&dir, &v);
-    let (new, _) = v.rekeyed("pw", None, FAST, true).unwrap();
+    let (new, _) = v.rekeyed("pw-long-enough", None, FAST, true).unwrap();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         store::rekey(&dir, &mut v, new, None, &mut |p: Progress| {
             if p.done == 1 {
@@ -508,7 +508,7 @@ fn interrupted_rekey_can_be_cancelled() {
         })
     }));
     store::rekey_cancel(&dir).unwrap();
-    let mut v = unlock(&dir, "pw");
+    let mut v = unlock(&dir, "pw-long-enough");
     assert!(store::check(&dir, &mut v, None).unwrap().is_clean());
     assert_eq!(all_files(&dir, &v), before);
 }
@@ -520,20 +520,20 @@ fn crash_after_commit_finishes_and_carries_over_late_files() {
     let dir = tmp.vault();
     let mut v = sample(&tmp);
     let before = all_files(&dir, &v);
-    let (new, _) = v.rekeyed("pw", Some("pw2"), FAST, false).unwrap();
+    let (new, _) = v.rekeyed("pw-long-enough", Some("pw2-long-enough"), FAST, false).unwrap();
     store::testing::STOP_AFTER_COMMIT.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(store::rekey(&dir, &mut v, new, None, &mut |_| {}).is_err());
     // Committed, swap not done. Meanwhile another computer syncs a file into the old tree.
     let old_t = v.tree();
     disk::write_file(&dir, &old_t, &ROOT_DIR_ID, "synced-late.txt", &b"late"[..], false).unwrap();
     // Next unlock: the swap finishes at load, and the check carries the late file over.
-    let mut v2 = unlock(&dir, "pw2");
+    let mut v2 = unlock(&dir, "pw2-long-enough");
     assert!(v2.config.prev.is_some());
     assert!(dir.join("d.old").exists());
     let c = store::check(&dir, &mut v2, None).unwrap();
     assert!(c.is_clean(), "{:?}", kinds(&c));
     assert!(!dir.join("d.old").exists());
-    assert!(unlock(&dir, "pw2").config.prev.is_none());
+    assert!(unlock(&dir, "pw2-long-enough").config.prev.is_none());
     let mut after = all_files(&dir, &v2);
     assert!(after.contains(&("synced-late.txt".to_string(), b"late".to_vec())));
     after.retain(|(n, _)| n != "synced-late.txt");
@@ -565,13 +565,13 @@ fn old_password_copies_are_removed_after_a_password_change() {
     // Saving without a key change keeps the format 1 copy.
     store::save_config(&dir, &v).unwrap();
     assert!(v1.is_file());
-    v.change_password("new", FAST).unwrap();
+    v.change_password("new-password", FAST).unwrap();
     store::save_config_local(&dir, &v, Some(&l)).unwrap();
     assert!(!v1.exists(), "the format 1 copy still opens with the old password");
     let backup = l.config_backup(&v.config.vault_id).unwrap();
     let c = folderbunker_core::vault::parse_config(&backup).unwrap();
-    assert!(Vault::unlock_with_password(c.clone(), "pw").is_err());
-    assert!(Vault::unlock_with_password(c, "new").is_ok());
+    assert!(Vault::unlock_with_password(c.clone(), "pw-long-enough").is_err());
+    assert!(Vault::unlock_with_password(c, "new-password").is_ok());
 }
 
 /// The in-app video player reads any part of a file, in any order, through one reader.
@@ -653,4 +653,22 @@ fn count_files(d: &std::path::Path) -> usize {
         .flatten()
         .map(|e| if e.path().is_dir() { count_files(&e.path()) } else { 1 })
         .sum()
+}
+
+/// A vault nested deeper than MAX_FOLDER_DEPTH is reported, not walked (no stack overflow on open).
+#[test]
+fn folders_nested_too_deep_are_reported_not_walked() {
+    let tmp = Tmp::new("deep");
+    let dir = tmp.vault();
+    let mut v = store::create(&dir, "pw-long-enough", FAST).unwrap().vault;
+    let l = tmp.local();
+    let t = store::tree_for(&v, Some(&l));
+    let mut id = ROOT_DIR_ID;
+    for _ in 0..folderbunker_core::tree::MAX_FOLDER_DEPTH + 2 {
+        id = disk::mkdir(&dir, &t, &id, "d").unwrap();
+    }
+    let c = store::check(&dir, &mut v, Some(&l)).unwrap();
+    assert!(c.report.issues.iter().any(|i| i.kind == IssueKind::ManifestDamaged), "{:?}", c.report.issues);
+    assert!(disk::usage(&dir, &t, &ROOT_DIR_ID).is_err());
+    assert!(store::verify_readable(&dir, &v).unwrap().iter().any(|u| u.reason.contains("too deep")));
 }

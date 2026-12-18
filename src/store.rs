@@ -310,11 +310,15 @@ pub struct Unreadable {
 pub fn verify_readable(dir: &Path, v: &Vault) -> Result<Vec<Unreadable>> {
     let t = v.tree().without_integrity();
     let mut bad = vec![];
-    verify_folder(dir, &t, &ROOT_DIR_ID, "", &mut bad)?;
+    verify_folder(dir, &t, &ROOT_DIR_ID, "", &mut bad, 0)?;
     Ok(bad)
 }
 
-fn verify_folder(dir: &Path, t: &Tree, id: &DirId, path: &str, bad: &mut Vec<Unreadable>) -> Result<()> {
+fn verify_folder(dir: &Path, t: &Tree, id: &DirId, path: &str, bad: &mut Vec<Unreadable>, depth: usize) -> Result<()> {
+    if depth > crate::tree::MAX_FOLDER_DEPTH {
+        bad.push(Unreadable { path: path.into(), reason: "folders nested too deep".into() });
+        return Ok(());
+    }
     let storage = disk::storage(dir, t, id);
     if !integrity::self_id_ok(dir, t, id) {
         bad.push(Unreadable { path: path.into(), reason: "folder id does not open".into() });
@@ -338,7 +342,7 @@ fn verify_folder(dir: &Path, t: &Tree, id: &DirId, path: &str, bad: &mut Vec<Unr
                 .ok()
                 .and_then(|s| t.open_child_id(id, &enc, &s).ok());
             match child {
-                Some(c) if disk::storage(dir, t, &c).is_dir() => verify_folder(dir, t, &c, &p, bad)?,
+                Some(c) if disk::storage(dir, t, &c).is_dir() => verify_folder(dir, t, &c, &p, bad, depth + 1)?,
                 _ => bad.push(Unreadable { path: p, reason: "folder does not open".into() }),
             }
         } else {
@@ -802,7 +806,7 @@ mod tests {
     fn master_key_unlock() {
         let dir = std::env::temp_dir().join(format!("fbstore3-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let c = create(&dir, "pw", KdfCost { m_kib: 1024, t: 1, p: 1 }).unwrap();
+        let c = create(&dir, "pw-long-enough", KdfCost { m_kib: 1024, t: 1, p: 1 }).unwrap();
         let key = c.vault.master_key();
         assert!(unlock_with_master_key(&dir, &key).is_ok());
         assert!(matches!(unlock_with_master_key(&dir, &[7u8; 32]), Err(Error::BadCredentials)));
@@ -814,7 +818,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fbstore2-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("x"), "x").unwrap();
-        assert!(create(&dir, "pw", KdfCost { m_kib: 1024, t: 1, p: 1 }).is_err());
+        assert!(create(&dir, "pw-long-enough", KdfCost { m_kib: 1024, t: 1, p: 1 }).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

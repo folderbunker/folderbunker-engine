@@ -250,7 +250,7 @@ fn make_v2_vectors() {
     fs::write(enc(&dir, &v), copy).unwrap();
     let dir = fresh("v2-tampered/recovery-key-swapped");
     let _ = fill(&dir);
-    let other = Vault::create("x", fast).unwrap().vault;
+    let other = Vault::create("x-long-enough", fast).unwrap().vault;
     let mut cfg = parse_config(&fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
     cfg.recovery.public = other.config.recovery.public.clone();
     fs::write(dir.join(CONFIG_FILE), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();

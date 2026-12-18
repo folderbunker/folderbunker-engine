@@ -28,6 +28,9 @@ pub use crate::names::ROOT_DIR_ID;
 
 pub const DATA_DIR: &str = "d";
 pub const DIR_ID_FILE: &str = "dir.fbid";
+/// Deepest folder nesting the engine walks. Far beyond any real vault; a crafted vault nested
+/// tens of thousands of levels deep is reported instead of overflowing the stack.
+pub const MAX_FOLDER_DEPTH: usize = 256;
 pub const SELF_ID_FILE: &str = "dirid.fbid";
 
 pub type DirId = [u8; 16];
@@ -39,8 +42,8 @@ pub enum EntryKind {
 }
 
 pub struct Tree {
-    path_key: [u8; 32],
-    content_key: [u8; 32],
+    path_key: zeroize::Zeroizing<[u8; 32]>,
+    content_key: zeroize::Zeroizing<[u8; 32]>,
     names: NameCipher,
     data_dir: String,
     integrity: Option<Integrity>,
@@ -58,7 +61,7 @@ const AAD_SELF: &[u8] = b"FolderBunker v1 own dir id";
 
 impl Tree {
     pub fn new(path_key: [u8; 32], content_key: [u8; 32], names: NameCipher) -> Self {
-        Tree { path_key, content_key, names, data_dir: DATA_DIR.into(), integrity: None, journal: None }
+        Tree { path_key: zeroize::Zeroizing::new(path_key), content_key: zeroize::Zeroizing::new(content_key), names, data_dir: DATA_DIR.into(), integrity: None, journal: None }
     }
 
     /// Keep folder manifests and the state file up to date (format 2).
@@ -116,7 +119,7 @@ impl Tree {
 
     /// Storage directory of a folder, relative to the vault root, with `/` separators.
     pub fn storage_path(&self, id: &DirId) -> String {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.path_key).expect("any key length");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.path_key.as_slice()).expect("any key length");
         mac.update(id);
         let h = base32(&mac.finalize().into_bytes()[..20]);
         format!("{}/{}/{}", self.data_dir, &h[..2], &h[2..])
@@ -278,12 +281,19 @@ pub mod disk {
 
     /// Total plain size of everything in a folder and its sub-folders.
     pub fn usage(root: &Path, t: &Tree, id: &DirId) -> Result<u64> {
+        usage_at(root, t, id, 0)
+    }
+
+    fn usage_at(root: &Path, t: &Tree, id: &DirId, depth: usize) -> Result<u64> {
+        if depth > super::MAX_FOLDER_DEPTH {
+            return Err(Error::Invalid("folders nested too deep".into()));
+        }
         let mut total = 0;
         for (name, kind, enc) in list(root, t, id)? {
             total += match kind {
                 EntryKind::File => file_size(root, t, id, &enc)?,
                 EntryKind::Folder => match child_dir(root, t, id, &name)? {
-                    Some(c) => usage(root, t, &c)?,
+                    Some(c) => usage_at(root, t, &c, depth + 1)?,
                     None => 0,
                 },
             };

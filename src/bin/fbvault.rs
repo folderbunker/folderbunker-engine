@@ -16,7 +16,8 @@
 //!   fbvault rekey-cancel <vault-dir>             (roll back an interrupted re-key)
 //!
 //! The password is read from the FB_PASSWORD environment variable,
-//! or typed when asked. To open a vault with its recovery key instead (a forgotten password),
+//! or typed when asked (not shown on screen; asked twice when creating a vault).
+//! New passwords need at least 10 characters. To open a vault with its recovery key instead (a forgotten password),
 //! set FB_RECOVERY_KEY; every command that reads the vault then uses it.
 
 use std::fs::{self, File};
@@ -30,15 +31,38 @@ use folderbunker_core::tree::{disk, DirId, EntryKind, Tree, ROOT_DIR_ID};
 use folderbunker_core::vault::{KdfCost, Vault, CONFIG_FILE};
 use folderbunker_core::{Error, Result};
 
-fn password() -> String {
-    if let Ok(p) = std::env::var("FB_PASSWORD") {
-        return p;
+/// Ask for a password. Typed at a terminal, it is not shown (echo off). Piped in (not a
+/// terminal), one line is read from standard input.
+fn ask(prompt: &str) -> String {
+    use std::io::IsTerminal;
+    if io::stdin().is_terminal() {
+        return rpassword::prompt_password(prompt).unwrap_or_default();
     }
-    eprint!("Password: ");
+    eprint!("{prompt}");
     io::stderr().flush().ok();
     let mut s = String::new();
     io::stdin().read_line(&mut s).ok();
     s.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn password() -> String {
+    if let Ok(p) = std::env::var("FB_PASSWORD") {
+        return p;
+    }
+    ask("Password: ")
+}
+
+/// A new password: typed twice at a terminal, so a typo can't lock the owner out.
+fn new_password() -> Result<String> {
+    if let Ok(p) = std::env::var("FB_PASSWORD") {
+        return Ok(p);
+    }
+    let first = ask("New password (at least 10 characters): ");
+    use std::io::IsTerminal;
+    if io::stdin().is_terminal() && ask("Type it again: ") != first {
+        return Err(Error::Invalid("the two passwords are not the same".into()));
+    }
+    Ok(first)
 }
 
 fn cost() -> KdfCost {
@@ -80,7 +104,7 @@ fn run(args: &[String]) -> Result<()> {
         if dir.join(CONFIG_FILE).exists() {
             return Err(Error::Invalid("a vault already exists here".into()));
         }
-        let c = store::create(&dir, &password(), cost())?;
+        let c = store::create(&dir, &new_password()?, cost())?;
         println!("Vault created (format {}).", c.vault.format());
         println!("Recovery key (write it down, it is shown only once):");
         println!("  {}", c.recovery_key.as_str());

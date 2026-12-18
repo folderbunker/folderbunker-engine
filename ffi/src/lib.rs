@@ -92,6 +92,7 @@ impl From<Error> for Fail {
             Error::Invalid(m) if m.starts_with("already exists") => FbStatus::AlreadyExists,
             Error::Invalid(m) if m.starts_with("no such folder") || m.starts_with("not found") => FbStatus::NotFound,
             Error::Invalid(_) => FbStatus::Invalid,
+            Error::WeakPassword(_) => FbStatus::Invalid,
             Error::NotEnoughMemory(mb) => return Fail(FbStatus::NotEnoughMemory, mb.to_string()),
             Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => FbStatus::NotFound,
             Error::Io(_) | Error::Json(_) => FbStatus::Io,

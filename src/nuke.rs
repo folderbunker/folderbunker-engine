@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn nuke_entries_and_vault() {
         let d = tmp("vault");
-        let c = store::create(&d, "pw", KdfCost { m_kib: 1024, t: 1, p: 1 }).unwrap();
+        let c = store::create(&d, "pw-long-enough", KdfCost { m_kib: 1024, t: 1, p: 1 }).unwrap();
         let t = c.vault.tree();
         let a = disk::mkdir(&d, &t, &ROOT_DIR_ID, "Projects").unwrap();
         let b = disk::mkdir(&d, &t, &a, "2026").unwrap();
