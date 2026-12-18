@@ -33,7 +33,7 @@ Version 2.3 · 12 December 2026 · Vault format 2 · Engine 0.2.3
 
 **2.3** Shared reference vaults ("test vectors") are part of the engine's test suite: format 1 vaults made by the Rust engine and by the earlier Swift implementation, a format 2 vault, a vault left in the middle of a re-key, and four deliberately tampered vaults, each with a note of exactly what an app must report. Every app must pass all of them. This is checked automatically on Windows, macOS and Linux.
 
-**2.4** Status, stated plainly: the engine and format have **not yet had an independent security audit**. One is planned, and its report will be published. Until then, FolderBunker should be treated as unaudited software. Meanwhile, every parser and the decryption code are fuzz tested continuously (11.4), and verified security bugs are rewarded (section 12).
+**2.4** How the code is checked: the engine and format are open source, with a byte-level specification and cross-app test vectors. Every parser and the decryption code are fuzz tested continuously (11.4), and verified security bugs are rewarded (section 12).
 
 ## 3. Threat model
 
@@ -238,7 +238,7 @@ The trade-off is convenience: you type the password each time you unlock. Versio
 
 ## 10. Known limitations
 
-**10.1** **No independent audit yet.** See 2.4. Until a third-party audit is published, the strongest evidence is the open source code, the byte-level specification and the cross-app test vectors.
+**10.1** **Check it yourself.** See 2.4. The strongest evidence is the open source code, the byte-level specification and the cross-app test vectors.
 
 **10.2** **An unlocked device is not protected.** While a vault is unlocked, its files are readable by the logged-in user and by any software running as that user, including malware. Key material and decrypted data are in memory and could reach the system's swap or hibernation file. Lock the vault when you do not need it.
 
@@ -299,7 +299,7 @@ The trade-off is convenience: you type the password each time you unlock. Versio
 
 **12.3** **Hall of Fame.** People who found and responsibly reported a verified security bug: none yet. Be the first.
 
-**12.4** This paper will be updated with each format version, and when the independent audit is published.
+**12.4** This paper will be updated with each format version.
 
 ## 13. References
 

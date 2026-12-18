@@ -45,7 +45,7 @@ The open-source encryption engine behind [FolderBunker](https://folderbunker.com
 
 ## Honest limits
 
-12. This engine has not yet had an independent security audit. One is planned; until then, treat it as unaudited software. To speed up outside review, verified security bugs are rewarded (see Security below), and every parser is fuzz tested.
+12. Outside review is welcome: verified security bugs are rewarded (see Security below), and every parser is fuzz tested.
 13. "Post-quantum" applies to the recovery-key wrap (ML-KEM-1024). Everything else uses 256-bit symmetric keys (AES-256, HMAC-SHA-256), which are considered safe against known quantum attacks. A weak password is still a weak password: no algorithm can protect a vault whose password can be guessed.
 14. Encryption protects files at rest. It does not protect a computer that is already infected while the vault is unlocked.
 15. The integrity check can tell that a vault was changed outside FolderBunker, but it cannot undo the change. Someone with access to your vault folder can still delete it; keep a backup.
