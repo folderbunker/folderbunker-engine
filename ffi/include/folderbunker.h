@@ -123,6 +123,42 @@ FbStatus fb_rekey_resume(const char *dir, const char *password, const char *reco
                          char **err);
 FbStatus fb_rekey_cancel(const char *dir, char **err);
 
+/* Safety passwords (decoy and terminator; iPhone 1.2). See src/safety.rs. */
+/* kind_out: 0 = real vault (handle for dir), 1 = decoy (handle for decoy_dir), 2 = terminated: the real
+ * vault's keys are destroyed, the decoy now sits in dir; *trash_out is a folder to shred with fb_shred_dir. */
+FbStatus fb_unlock_safe(const char *dir, const char *decoy_dir, const char *password, const char *local_dir,
+                        FbVault **vault_out, int32_t *kind_out, int32_t *level_out, char **trash_out, char **err);
+/* The folder of the decoy at level (1 = decoy_dir). Free path_out with fb_string_free. */
+FbStatus fb_safety_decoy_dir(const char *decoy_dir, uint32_t level, char **path_out, char **err);
+/* replaced_out (may be NULL): 1 = a terminator set inside the decoy erased the decoy since the last real unlock. */
+FbStatus fb_safety_ensure(const FbVault *v, const char *decoy_dir, int32_t *replaced_out, char **err);
+/* flags_out: bit 0 = decoy on, bit 1 = terminator on. changed_out may be NULL. Real vault or decoy (its own). */
+FbStatus fb_safety_status(const FbVault *v, uint32_t *flags_out, uint64_t *changed_out, char **err);
+/* which: 0 = decoy, 1 = terminator. new_password NULL = turn off. result_out: 0 = done,
+ * 1 = too close to the vault password, 2 = same as the other safety password, 3 = already opens something else. */
+FbStatus fb_safety_set(const FbVault *v, const char *decoy_dir, const char *password, uint32_t which,
+                       const char *new_password, int32_t *result_out, char **err);
+/* Inside a decoy (v = decoy handle): its own decoy/terminator password, for real. password = the one that opens
+ * this decoy. result_out as fb_safety_set, plus 4 = deepest decoy (nothing can be set; show-only). */
+FbStatus fb_safety_set_in_decoy(const FbVault *v, const char *vault_dir, const char *decoy_dir, const char *password,
+                                uint32_t which, const char *new_password, int32_t *result_out, char **err);
+/* Inside a decoy: end what was set inside it. shred_below 1 after its Nuke, 0 after a new protection level. */
+FbStatus fb_safety_decoy_clear(const FbVault *v, const char *vault_dir, const char *decoy_dir, int32_t shred_below, char **err);
+/* Real vault, after a new protection level: the decoys' own rows go Off too. */
+FbStatus fb_safety_reset_nested(const FbVault *v, const char *decoy_dir, char **err);
+/* Inside a decoy (v = decoy handle, any level): change the password that opens it. old_password NULL after a
+ * recovery-key unlock. result_out: 0 = done, 2 = opens something else (refused). */
+FbStatus fb_safety_change_decoy_password(const FbVault *v, const char *vault_dir, const char *decoy_dir,
+                                         const char *old_password, const char *new_password, int32_t *result_out,
+                                         char **err);
+/* Inside a decoy (v = decoy handle): check the password that opens it. Never unlocks the real vault or terminates. */
+FbStatus fb_safety_check_decoy_password(const FbVault *v, const char *vault_dir, const char *decoy_dir,
+                                        const char *password, char **err);
+/* Recovery key: the real vault's or a decoy's. kind_out: 0 = real (dir), 1 = decoy (level_out, may be NULL). */
+FbStatus fb_unlock_recovery_safe(const char *dir, const char *decoy_dir, const char *recovery_key,
+                                 const char *local_dir, FbVault **vault_out, int32_t *kind_out, int32_t *level_out,
+                                 char **err);
+
 #ifdef __cplusplus
 }
 #endif

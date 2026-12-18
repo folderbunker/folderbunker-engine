@@ -84,6 +84,17 @@ impl LocalState {
         None
     }
 
+    /// Shred everything this device keeps about a vault (its config copy holds wrapped keys).
+    /// Best effort: a file that can't be shredded is left.
+    pub fn forget(&self, vault_id: &str) {
+        for ext in ["config.json", "seen", "path", "journal"] {
+            let p = self.path(vault_id, ext);
+            if p.is_file() {
+                let _ = crate::nuke::shred_file(&p);
+            }
+        }
+    }
+
     pub fn save_config_backup(&self, vault_id: &str, json: &str) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
         crate::integrity::write_atomic(&self.path(vault_id, "config.json"), json.as_bytes())

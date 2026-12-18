@@ -18,6 +18,7 @@ The open-source encryption engine behind [FolderBunker](https://folderbunker.com
 | Path | What it does |
 | --- | --- |
 | `docs/VAULT_FORMAT.md` | The vault format, version 2: every key, every byte, every file on disk, plus the whole-vault integrity check, re-key and the upgrade from version 1. |
+| `docs/SAFETY_PASSWORDS.md` | Optional decoy and terminator passwords (iPhone): the extra slots file, the decoy vaults and what a terminator password erases. |
 | `docs/SECURITY_WHITEPAPER.md` | The security whitepaper: the design in plain language, what it resists and what it does not. |
 | `src/vault.rs` | Vault config, master key, password slot (Argon2id) and recovery slot. |
 | `src/hybrid.rs` | Hybrid post-quantum key wrapping: X25519 + ML-KEM-1024 (FIPS 203), combined with HKDF-SHA-256. |
@@ -28,6 +29,7 @@ The open-source encryption engine behind [FolderBunker](https://folderbunker.com
 | `src/local.rs` | What each computer remembers about a vault (last seen state, config backup, crash journal). |
 | `src/store.rs` | Creating, opening, checking, upgrading and re-keying a vault on disk, with safe resume after a crash. |
 | `src/nuke.rs` | Secure delete (crypto-shredding plus overwrite). |
+| `src/safety.rs` | Decoy and terminator passwords: extra password slots tried with one Argon2id, decoy vaults up to two levels deep, and the terminator erase. |
 | `src/bin/fbvault.rs` | `fbvault`, a small command-line tool to create and read vaults. |
 | `ffi/` | A C interface to the engine, used by the Mac app (Swift). |
 | `fuzz/` | Fuzz tests for every parser and for decryption (cargo-fuzz). |

@@ -32,7 +32,7 @@ use folderbunker_core::local::LocalState;
 use folderbunker_core::store::{self, Progress};
 use folderbunker_core::tree::{disk, DirId, EntryKind, Tree, ROOT_DIR_ID};
 use folderbunker_core::vault::{KdfCost, Vault};
-use folderbunker_core::{nuke, Error};
+use folderbunker_core::{nuke, safety, Error};
 use zeroize::Zeroizing;
 
 /// Result codes (also in `folderbunker.h`).
@@ -327,6 +327,280 @@ pub unsafe extern "C" fn fb_unlock_master_key(
         k.copy_from_slice(unsafe { std::slice::from_raw_parts(key, 32) });
         let v = store::unlock_with_master_key(&dir, &k)?;
         out(vault_out, boxed(dir, v, local))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Safety passwords (decoy and terminator, safety.rs; iPhone 1.2)
+
+/// Unlock with a password that may be the real one, a decoy password or a terminator password (of any
+/// level, safety.rs). `kind_out`: 0 = the real vault (handle for `dir`), 1 = a decoy (handle for its
+/// folder, `fb_safety_decoy_dir(decoy_dir, level)`; `level_out` gets 1, 2 or 3), 2 = terminated: the real
+/// vault's keys are destroyed, the decoy now sits in `dir` (handle for `dir`). `trash_out` gets a folder to
+/// shred with `fb_shred_dir` (in the background) after a terminator of any level (kind 2, or kind 1 when a
+/// terminator set inside a decoy erased that decoy); otherwise NULL. `level_out` may be NULL; 0 unless kind 1.
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_unlock_safe(
+    dir: *const c_char,
+    decoy_dir: *const c_char,
+    password: *const c_char,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    kind_out: *mut i32,
+    level_out: *mut i32,
+    trash_out: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, decoy, pw, local) =
+            unsafe { (PathBuf::from(s(dir)?), PathBuf::from(s(decoy_dir)?), s(password)?, local_of(opt_s(local_dir)?)) };
+        out(trash_out, std::ptr::null_mut())?;
+        if !level_out.is_null() {
+            out(level_out, 0)?;
+        }
+        match safety::unlock(&dir, &decoy, pw, local.as_ref())? {
+            safety::Unlocked::Real(v) => {
+                out(kind_out, 0)?;
+                out(vault_out, boxed(dir, v, local))
+            }
+            safety::Unlocked::Decoy { vault, level, trash } => {
+                out(kind_out, 1)?;
+                if !level_out.is_null() {
+                    out(level_out, level as i32)?;
+                }
+                if let Some(t) = trash {
+                    out(trash_out, to_c(&t.to_string_lossy()))?;
+                }
+                out(vault_out, boxed(safety::decoy_dir_at(&decoy, level), vault, local))
+            }
+            safety::Unlocked::Terminated { vault, trash } => {
+                out(kind_out, 2)?;
+                out(trash_out, to_c(&trash.to_string_lossy()))?;
+                out(vault_out, boxed(dir, vault, local))
+            }
+        }
+    })
+}
+
+/// The folder of the decoy vault at `level` (1 = `decoy_dir` itself). Free with `fb_string_free`.
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_decoy_dir(decoy_dir: *const c_char, level: u32, path_out: *mut *mut c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let d = PathBuf::from(unsafe { s(decoy_dir)? });
+        out(path_out, to_c(&safety::decoy_dir_at(&d, level as usize).to_string_lossy()))
+    })
+}
+
+/// After a real unlock: make sure the safety passwords' file and the (empty) decoy vault exist.
+/// `replaced_out` (may be NULL): 1 if a terminator password set inside the decoy erased the decoy since
+/// the last real unlock (tell the owner: the decoy now opens with that password), else 0.
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_ensure(v: *const FbVault, decoy_dir: *const c_char, replaced_out: *mut i32, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let replaced = safety::ensure(&i.dir, Path::new(unsafe { s(decoy_dir)? }), &i.vault)?;
+        if !replaced_out.is_null() {
+            out(replaced_out, i32::from(replaced))?;
+        }
+        Ok(())
+    })
+}
+
+/// Which safety passwords are on: bit 0 = decoy, bit 1 = terminator. `changed_out` (may be NULL):
+/// when they were last changed, in seconds since 1970 (0 = never). For the real vault or a decoy (its own).
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_status(v: *const FbVault, flags_out: *mut u32, changed_out: *mut u64, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let st = safety::status(&i.dir, &i.vault);
+        out(flags_out, u32::from(st.decoy) | (u32::from(st.terminator) << 1))?;
+        if !changed_out.is_null() {
+            out(changed_out, st.changed)?;
+        }
+        Ok(())
+    })
+}
+
+fn set_result(r: safety::SetResult) -> i32 {
+    match r {
+        safety::SetResult::Done => 0,
+        safety::SetResult::TooClose => 1,
+        safety::SetResult::SameAsOther => 2,
+        safety::SetResult::InUse => 3,
+        safety::SetResult::NotHere => 4,
+    }
+}
+
+/// Turn a safety password on (`new_password` given) or off (NULL). `which`: 0 = decoy, 1 = terminator.
+/// `password` is the vault password, checked first (FB_BAD_CREDENTIALS if wrong). `decoy_dir`: the decoy
+/// folder (turning the decoy off also ends what was set inside it). `result_out`: 0 = done,
+/// 1 = refused: the same as or one typo away from the vault password, 2 = refused: the same as the other
+/// safety password, 3 = refused: already opens something else.
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_set(
+    v: *const FbVault,
+    decoy_dir: *const c_char,
+    password: *const c_char,
+    which: u32,
+    new_password: *const c_char,
+    result_out: *mut i32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let d = PathBuf::from(unsafe { s(decoy_dir)? });
+        let r = safety::set(&i.dir, &d, &i.vault, unsafe { s(password)? }, which as usize, unsafe { opt_s(new_password)? })?;
+        out(result_out, set_result(r))
+    })
+}
+
+/// Inside a decoy (v = the decoy's handle, any level): turn its own decoy or terminator password on or off,
+/// for real (safety.rs `set_in_decoy`). `password` is the password that opens this decoy (wrong: the
+/// wrong-password error). result_out: as `fb_safety_set`, plus 4 = the deepest decoy, where nothing can be
+/// set (the app shows the row only, until the lock).
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_set_in_decoy(
+    v: *const FbVault,
+    vault_dir: *const c_char,
+    decoy_dir: *const c_char,
+    password: *const c_char,
+    which: u32,
+    new_password: *const c_char,
+    result_out: *mut i32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (dir, d, pw, new) =
+            unsafe { (PathBuf::from(s(vault_dir)?), PathBuf::from(s(decoy_dir)?), s(password)?, opt_s(new_password)?) };
+        let r = safety::set_in_decoy(&dir, &d, &i.dir, &i.vault, pw, which as usize, new)?;
+        out(result_out, set_result(r))
+    })
+}
+
+/// Inside a decoy: end everything set inside it (safety.rs `decoy_clear`). `shred_below` 1 after its
+/// Nuke (the decoys below are shredded), 0 after a new protection level (kept).
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_decoy_clear(
+    v: *const FbVault,
+    vault_dir: *const c_char,
+    decoy_dir: *const c_char,
+    shred_below: i32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (dir, d) = unsafe { (PathBuf::from(s(vault_dir)?), PathBuf::from(s(decoy_dir)?)) };
+        Ok(safety::decoy_clear(&dir, &d, &i.dir, &i.vault, shred_below != 0)?)
+    })
+}
+
+/// In the real vault, after a new protection level turned the safety passwords off: the decoys' own rows
+/// go Off too (safety.rs `reset_nested`).
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_reset_nested(v: *const FbVault, decoy_dir: *const c_char, err: *mut *mut c_char) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        safety::reset_nested(&i.dir, Path::new(unsafe { s(decoy_dir)? }), &i.vault);
+        Ok(())
+    })
+}
+
+/// Inside a decoy (v = the decoy's handle, any level): change the password that opens it (safety.rs
+/// `change_decoy_password`). `vault_dir` is the real vault's folder, `decoy_dir` the level-1 decoy folder.
+/// `old_password` is the password it was opened with, or NULL after a recovery-key unlock. result_out:
+/// 0 = done, 2 = opens something else (refused). A wrong old password gives the wrong-password error.
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_change_decoy_password(
+    v: *const FbVault,
+    vault_dir: *const c_char,
+    decoy_dir: *const c_char,
+    old_password: *const c_char,
+    new_password: *const c_char,
+    result_out: *mut i32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (dir, d, old, new) =
+            unsafe { (PathBuf::from(s(vault_dir)?), PathBuf::from(s(decoy_dir)?), opt_s(old_password)?, s(new_password)?) };
+        let r = safety::change_decoy_password(&dir, &d, &i.dir, &i.vault, old, new)?;
+        out(result_out, if r == safety::SetResult::Done { 0 } else { 2 })
+    })
+}
+
+/// Inside a decoy (v = decoy handle, any level): check the password that opens it. Never unlocks the real
+/// vault or terminates. A wrong one gives the wrong-password error.
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_safety_check_decoy_password(
+    v: *const FbVault,
+    vault_dir: *const c_char,
+    decoy_dir: *const c_char,
+    password: *const c_char,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let i = lock(unsafe { handle(v)? });
+        let (dir, d, pw) = unsafe { (PathBuf::from(s(vault_dir)?), PathBuf::from(s(decoy_dir)?), s(password)?) };
+        Ok(safety::check_decoy_password(&dir, &d, &i.dir, &i.vault, pw)?)
+    })
+}
+
+/// Unlock with a recovery key that may be the real vault's or a decoy's (all always tried, same time).
+/// kind_out: 0 = real vault (handle for dir), 1 = a decoy (handle for its folder; `level_out`, may be NULL,
+/// gets its level).
+/// # Safety
+/// Follows the safety rules at the top of this file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_unlock_recovery_safe(
+    dir: *const c_char,
+    decoy_dir: *const c_char,
+    recovery_key: *const c_char,
+    local_dir: *const c_char,
+    vault_out: *mut *mut FbVault,
+    kind_out: *mut i32,
+    level_out: *mut i32,
+    err: *mut *mut c_char,
+) -> FbStatus {
+    guard(err, || {
+        let (dir, decoy, rk, local) =
+            unsafe { (PathBuf::from(s(dir)?), PathBuf::from(s(decoy_dir)?), s(recovery_key)?, local_of(opt_s(local_dir)?)) };
+        if !level_out.is_null() {
+            out(level_out, 0)?;
+        }
+        match safety::unlock_recovery(&dir, &decoy, rk)? {
+            safety::Unlocked::Decoy { vault, level, .. } => {
+                out(kind_out, 1)?;
+                if !level_out.is_null() {
+                    out(level_out, level as i32)?;
+                }
+                out(vault_out, boxed(safety::decoy_dir_at(&decoy, level), vault, local))
+            }
+            safety::Unlocked::Real(v) | safety::Unlocked::Terminated { vault: v, .. } => {
+                out(kind_out, 0)?;
+                out(vault_out, boxed(dir, v, local))
+            }
+        }
     })
 }
 
@@ -853,8 +1127,19 @@ pub unsafe extern "C" fn fb_change_password(
 ) -> FbStatus {
     guard(err, || {
         let mut i = lock(unsafe { handle(v)? });
-        i.vault.change_password(unsafe { s(new_password)? }, cost(m_kib, t, p))?;
-        Ok(store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?)
+        let (pw, c) = (unsafe { s(new_password)? }, cost(m_kib, t, p));
+        let i = &mut *i;
+        if safety::has_extra(&i.dir) && i.vault.password_cost() == Some(c) {
+            // Safety passwords: keep the salt and cost so they keep working (safety.rs).
+            return match safety::change_password(&i.dir, &mut i.vault, pw, i.local.as_ref())? {
+                safety::SetResult::Done => Ok(()),
+                _ => Err(invalid("safety: same as a safety password")),
+            };
+        }
+        i.vault.change_password(pw, c)?;
+        store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?;
+        safety::password_slot_changed(&i.dir, &i.vault)?;
+        Ok(())
     })
 }
 
@@ -873,7 +1158,10 @@ pub unsafe extern "C" fn fb_set_password_cost(
     guard(err, || {
         let mut i = lock(unsafe { handle(v)? });
         i.vault.set_password_cost(unsafe { s(password)? }, cost(m_kib, t, p))?;
-        Ok(store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?)
+        store::save_config_local(&i.dir, &i.vault, i.local.as_ref())?;
+        // A new salt and cost: the safety passwords can't open any more and are turned off.
+        safety::password_slot_changed(&i.dir, &i.vault)?;
+        Ok(())
     })
 }
 

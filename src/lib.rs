@@ -11,6 +11,7 @@ pub mod integrity;
 pub mod local;
 pub mod names;
 pub mod nuke;
+pub mod safety;
 pub mod store;
 pub mod tree;
 pub mod vault;
