@@ -17,7 +17,7 @@ static int32_t seen(void *ctx, uint64_t done, uint64_t total) {
 int main(int argc, char **argv) {
     const char *dir = argv[1], *local = argv[2];
     FbVault *v = NULL; char *rk = NULL, *err = NULL, *json = NULL;
-    ok(fb_create(dir, "pw", 1024, 1, 1, local, &v, &rk, &err), err);
+    ok(fb_create(dir, "pw-long-enough", 1024, 1, 1, local, &v, &rk, &err), err);
     assert(strncmp(rk, "FB-", 3) == 0);
     ok(fb_mkdir(v, "Docs/2026", &err), err);
     ok(fb_write(v, "Docs/2026/a.txt", (const uint8_t *)"alpha", 5, &err), err);
@@ -48,13 +48,13 @@ int main(int argc, char **argv) {
     ok(fb_check(v, &json, &err), err); assert(strstr(json, "\"clean\":true")); fb_string_free(json);
     /* Re-key with a new password and recovery key. */
     FbVault *nv = NULL; char *nrk = NULL; uint64_t done = 0;
-    ok(fb_rekey_prepare(v, "pw", "pw2", 1024, 1, 1, 1, NULL, &nv, &nrk, &err), err);
+    ok(fb_rekey_prepare(v, "pw-long-enough", "pw2-long-enough", 1024, 1, 1, 1, NULL, &nv, &nrk, &err), err);
     assert(nrk != NULL);
     ok(fb_rekey_run(v, nv, progress, &done, &err), err);
     assert(done == 1);
     ok(fb_read(v, "b.txt", 0, &b, &err), err); assert(b.len == 5); fb_bytes_free(b);
     fb_vault_free(v);
-    assert(fb_unlock_password(dir, "pw", local, &v, &err) == FB_BAD_CREDENTIALS); fb_string_free(err); err = NULL;
+    assert(fb_unlock_password(dir, "pw-long-enough", local, &v, &err) == FB_BAD_CREDENTIALS); fb_string_free(err); err = NULL;
     ok(fb_unlock_recovery_key(dir, nrk, local, &v, &err), err);
     ok(fb_info(v, &json, &err), err); assert(strstr(json, "\"key_epoch\":2")); fb_string_free(json);
     fb_vault_free(v);
