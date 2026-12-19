@@ -259,7 +259,7 @@ pub fn nuke_vault(root: &Path) -> Result<()> {
         let p = e?.path();
         let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         if p.is_file()
-            && (n == ".ds_store" || n == "desktop.ini" || n.starts_with("vault.fbk.json") || n.starts_with("vault.fbs") || n == "rekey.lock")
+            && (n == ".ds_store" || n == "desktop.ini" || n.starts_with("vault.fbk.json") || n.starts_with("vault.fbs") || n == crate::safety::EXTRA_FILE || n == "rekey.lock")
         {
             shred_file(&p)?;
         }

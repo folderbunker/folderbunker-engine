@@ -161,6 +161,13 @@ impl Default for KdfCost {
     }
 }
 
+/// What a typed password opened (`Vault::unlock_password_or_extra`).
+pub(crate) enum PasswordMatch {
+    Real(Vault),
+    /// An extra slot: its index, its opened contents, and the derived key with its salt and cost.
+    Extra { index: usize, plain: Zeroizing<Vec<u8>>, kek: Zeroizing<[u8; 32]>, salt: Vec<u8>, cost: KdfCost },
+}
+
 /// An unlocked vault (holds the master key in memory; wiped on drop).
 pub struct Vault {
     pub config: VaultConfig,
@@ -269,6 +276,128 @@ impl Vault {
             salt: b64(&salt),
             sealed: b64(&seal(&kek, master, &slot_aad(&c.vault_id, c.key_epoch, "password"))),
         })
+    }
+
+    /// A vault with the given master key whose password slot is sealed with a random key and whose
+    /// recovery key is thrown away: it opens only with its master key until `set_password_slot_from_kek`
+    /// gives it a password. Used for the decoy vault (`safety.rs`), which looks like any other vault.
+    pub(crate) fn create_sealed_away(master: Zeroizing<[u8; 32]>, cost: KdfCost) -> Result<Vault> {
+        let recovery = Identity::from_seed(*Zeroizing::new(random::<32>()));
+        let vault_id = b64url(&random::<16>());
+        let mut config = VaultConfig {
+            format: FORMAT_VERSION,
+            vault_id: vault_id.clone(),
+            key_epoch: 1,
+            password: None,
+            recovery: RecoverySlot {
+                public: recovery.public().clone(),
+                wrap: recovery.public().wrap(master.as_slice(), &slot_aad(&vault_id, 1, "recovery"))?,
+            },
+            members: vec![],
+            prev: None,
+            mac: None,
+        };
+        let kek = Zeroizing::new(random::<32>());
+        config.password = Some(Self::slot_from_kek(&config, &master, &random::<16>(), cost, &kek));
+        Ok(Vault { config, master })
+    }
+
+    fn slot_from_kek(c: &VaultConfig, master: &[u8; 32], salt: &[u8], cost: KdfCost, kek: &[u8; 32]) -> PasswordSlot {
+        PasswordSlot {
+            kdf: "argon2id".into(),
+            m_kib: cost.m_kib,
+            t: cost.t,
+            p: cost.p,
+            salt: b64(salt),
+            sealed: b64(&seal(kek, master, &slot_aad(&c.vault_id, c.key_epoch, "password"))),
+        }
+    }
+
+    /// Give this vault a password slot made from a key already derived with Argon2id (`salt`, `cost`),
+    /// so no second derivation is needed (the terminator password, `safety.rs`).
+    pub(crate) fn set_password_slot_from_kek(&mut self, salt: &[u8], cost: KdfCost, kek: &[u8; 32]) {
+        self.config.password = Some(Self::slot_from_kek(&self.config, &self.master, salt, cost, kek));
+    }
+
+    /// The salt and cost of the password slot (extra slots, `safety.rs`, use the same ones).
+    pub(crate) fn password_salt_and_cost(&self) -> Result<(Vec<u8>, KdfCost)> {
+        let slot = self.config.password.as_ref().ok_or(Error::BadCredentials)?;
+        Ok((unb64(&slot.salt)?, KdfCost { m_kib: slot.m_kib, t: slot.t, p: slot.p }))
+    }
+
+    /// The key an extra slot for `password` is sealed with: Argon2id with the password slot's salt and cost.
+    pub(crate) fn extra_kek(&self, password: &str) -> Result<Zeroizing<[u8; 32]>> {
+        Self::extra_kek_for(&self.config, password)
+    }
+
+    /// `extra_kek` from a vault's config alone (the vault itself may be locked: a change of the decoy
+    /// password made from inside the decoy, `safety.rs`).
+    pub(crate) fn extra_kek_for(config: &VaultConfig, password: &str) -> Result<Zeroizing<[u8; 32]>> {
+        let slot = config.password.as_ref().ok_or(Error::BadCredentials)?;
+        let cost = KdfCost { m_kib: slot.m_kib, t: slot.t, p: slot.p };
+        password_kek(&password_nfc(password), &unb64(&slot.salt)?, cost)
+    }
+
+    /// True if `kek` opens the password slot of `config` (used to refuse a decoy password that is the
+    /// vault password, without learning anything else).
+    pub(crate) fn kek_opens_password(config: &VaultConfig, kek: &[u8; 32]) -> bool {
+        let Some(slot) = config.password.as_ref() else { return false };
+        let Ok(sealed) = unb64(&slot.sealed) else { return false };
+        open(kek, &sealed, &slot_aad(&config.vault_id, config.key_epoch, "password"), Error::BadCredentials).is_ok()
+    }
+
+    /// Like `change_password`, but keeps the slot's salt and cost, so the extra slots (made with the same
+    /// salt and cost, `safety.rs`) keep working.
+    pub(crate) fn change_password_keep_salt(&mut self, new_password: &str) -> Result<()> {
+        let (salt, cost) = self.password_salt_and_cost()?;
+        let kek = password_kek(&password_nfc(new_password), &salt, cost)?;
+        self.set_password_slot_from_kek(&salt, cost, &kek);
+        Ok(())
+    }
+
+    /// Unlock with a password, trying the password slot and every extra slot with ONE Argon2id per
+    /// password form (same salt and cost). Every slot is tried every time, so the real password, an
+    /// extra one and a wrong one all cost the same work (`safety.rs`).
+    pub(crate) fn unlock_password_or_extra(
+        config: VaultConfig,
+        password: &str,
+        extras: &[Vec<u8>],
+        extra_aad: &dyn Fn(usize) -> Vec<u8>,
+    ) -> Result<PasswordMatch> {
+        Self::check_version(&config)?;
+        let slot = config.password.as_ref().ok_or(Error::BadCredentials)?;
+        if slot.kdf != "argon2id" {
+            return Err(Error::Invalid(format!("unknown kdf {}", slot.kdf)));
+        }
+        let cost = KdfCost { m_kib: slot.m_kib, t: slot.t, p: slot.p };
+        let salt = unb64(&slot.salt)?;
+        let sealed = unb64(&slot.sealed)?;
+        let aad = slot_aad(&config.vault_id, config.key_epoch, "password");
+        for form in password_forms(password) {
+            let kek = password_kek(&form, &salt, cost)?;
+            let main = open(&kek, &sealed, &aad, Error::BadCredentials);
+            let mut hit = None;
+            for (i, e) in extras.iter().enumerate() {
+                if let Ok(p) = open(&kek, e, &extra_aad(i), Error::BadCredentials) {
+                    if hit.is_none() {
+                        hit = Some((i, Zeroizing::new(p)));
+                    }
+                }
+            }
+            match main {
+                Ok(m) => {
+                    let m = Zeroizing::new(m);
+                    let v = Vault { master: Zeroizing::new(to_array(&m)?), config }.verified()?;
+                    return Ok(PasswordMatch::Real(v));
+                }
+                Err(Error::BadCredentials) => {}
+                Err(e) => return Err(e),
+            }
+            if let Some((index, plain)) = hit {
+                return Ok(PasswordMatch::Extra { index, plain, kek, salt, cost });
+            }
+        }
+        Err(Error::BadCredentials)
     }
 
     fn check_version(c: &VaultConfig) -> Result<()> {

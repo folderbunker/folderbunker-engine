@@ -26,6 +26,17 @@ pub fn create(dir: &Path, password: &str, cost: KdfCost) -> Result<Created> {
     Ok(c)
 }
 
+/// Make a vault in `dir` (empty or not there yet) from a vault already made in memory
+/// (the decoy vault, `safety.rs`).
+pub fn create_from(dir: &Path, v: Vault) -> Result<()> {
+    if dir.exists() && fs::read_dir(dir)?.next().is_some() {
+        return Err(Error::Invalid("please choose an empty folder for the new vault".into()));
+    }
+    fs::create_dir_all(dir)?;
+    disk::init_root(dir, &v.tree())?;
+    save_config(dir, &v)
+}
+
 /// Read the config, after finishing or rolling back an interrupted swap (VAULT_FORMAT.md 3.11, 7.4).
 pub fn load_config(dir: &Path) -> Result<VaultConfig> {
     repair_interrupted_rekey(dir)?;
