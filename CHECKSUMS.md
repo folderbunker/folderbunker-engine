@@ -6,13 +6,13 @@
 
 | File | Version | SHA-256 |
 |---|---|---|
-| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.15 (signed and notarized, built from claude/mac-website-0.2.15 78a2011) | `d77ab2f9a76676f8b25dcde3aa1fdb6ccf6ee2753bc454430ee812e033f94ac5` |
+| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.16 (signed and notarized, built from claude/mac-website-0.2.16 29ccc40) | `2d0f9a72f37d7b58bb0540a45ca668f2df9ee50aa2a3902aaa1bb2b23597371e` |
 | FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.12 (signed, built from next/windows 0cc4f5e) | `4fd569df381df41e0e59324f524353e10d84c69cc8c79346c0d2dbfcadb97caa` |
 
 3. How to check a download:
    - Mac, in Terminal: `shasum -a 256 ~/Downloads/FolderBunker.dmg`
    - Windows, in PowerShell: `Get-FileHash $HOME\Downloads\FolderBunker.exe -Algorithm SHA256`
 
-4. Both apps use this engine and vault format 2. Windows 0.3.12 and Mac 0.2.15 are built on engine 0.2.3 (with small fixes to how folders are listed, and support for .bunker files, whose format is in docs/BUNKER_FORMAT.md; that code is not in this repository yet), which opens a password with letters such as ü or ş however it was typed or pasted (VAULT_FORMAT.md 3.4.6). Windows 0.3.12 also has the security fixes of engine 0.2.4. The apps' user interfaces are not part of this repository. The Mac app is signed with the Apple Developer ID "Developer ID Application: Alper Nese (LJ579PJY74)" and notarized by Apple; on a Mac you can check this with `spctl -a -vvv -t open --context context:primary-signature ~/Downloads/FolderBunker.dmg`. The Windows app is signed by "Alper Nese" through Microsoft Artifact Signing; on Windows, right-click FolderBunker.exe, choose Properties, then Digital Signatures to see it. Download both only from folderbunker.com.
+4. Both apps use this engine and vault format 2. Windows 0.3.12 and Mac 0.2.16 are built on engine 0.2.3 (with small fixes to how folders are listed, and support for .bunker files, whose format is in docs/BUNKER_FORMAT.md; that code is not in this repository yet), which opens a password with letters such as ü or ş however it was typed or pasted (VAULT_FORMAT.md 3.4.6). Windows 0.3.12 also has the security fixes of engine 0.2.4. The apps' user interfaces are not part of this repository. The Mac app is signed with the Apple Developer ID "Developer ID Application: Alper Nese (LJ579PJY74)" and notarized by Apple; on a Mac you can check this with `spctl -a -vvv -t open --context context:primary-signature ~/Downloads/FolderBunker.dmg`. The Windows app is signed by "Alper Nese" through Microsoft Artifact Signing; on Windows, right-click FolderBunker.exe, choose Properties, then Digital Signatures to see it. Download both only from folderbunker.com.
 
 5. This file is updated with every new app download. Its Git history keeps the checksums of earlier versions.
