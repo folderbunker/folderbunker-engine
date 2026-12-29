@@ -6,7 +6,7 @@
 
 | File | Version | SHA-256 |
 |---|---|---|
-| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.17 (signed and notarized, built from claude/mac-website-0.2.17 c891330) | `ec6de079c91ae908ac735a5b9e3139b308b5d84cf9a8482915e7b7be2385f895` |
+| FolderBunker.dmg (Mac, universal: Apple silicon, Intel preview, macOS 26 or later) | 0.2.17 (signed and notarized, built from c891330) | `ec6de079c91ae908ac735a5b9e3139b308b5d84cf9a8482915e7b7be2385f895` |
 | FolderBunker.exe (Windows 10 or 11, 64-bit) | 0.3.15 (signed, built from 76735c27) | `babbeb8bb1343a3aaa6acfc1764b35ab577cac6bdc06d6a7a51cf23959329f2d` |
 
 3. How to check a download:
