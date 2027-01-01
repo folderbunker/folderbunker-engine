@@ -12,9 +12,11 @@ Status: version 1, 16 December 2026. Reference implementation: `VaultCore/Engine
 
 ## 2. What an outsider can see
 
-2.1. That it is a .bunker file (the readable first line), the format version, how many ways it can be opened (one password slot and/or N FolderBunker ID slots), the password-hashing settings, and the total size rounded up by Padmé padding (section 7).
+2.1. That it is a .bunker file (the readable first line), the format version, how many ways it can be opened (one password slot and/or N FolderBunker ID slots), the password-hashing settings, and the total size. Because each file is stored as its own encrypted stream (section 6), the number of files and the stored size of each one can also be seen.
 
-2.2. Everything else is encrypted: file and folder names, the folder structure, the number of files, sizes, dates and contents. Who the recipients are is not stored.
+2.2. File and folder names, the folder structure, dates and contents are encrypted. Who the recipients are is not stored.
+
+2.3. Version 2 of the format hides the number of files and their sizes as well. It will be described here when apps that read it are available.
 
 ## 3. Layout
 
