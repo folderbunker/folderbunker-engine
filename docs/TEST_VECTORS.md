@@ -57,3 +57,20 @@ cmp /tmp/hello.txt tests/vectors/v1-mac/plain/hello.txt && echo identical
 16. Never regenerate an existing vector. A vector that changes is no longer evidence of compatibility.
 17. A new vector is added for every new format feature. Format 2 added `v2-basic`, `v2-rekey-interrupted` and `v2-tampered`.
 18. Any change to bytes on disk needs a new format version and new vectors; the old vectors must keep passing.
+
+## .bunker files
+
+19. `tests/vectors/bunker-v1/` and `bunker-v2/` hold .bunker files in versions 1 and 2 of the format (`docs/BUNKER_FORMAT.md`), made with the same cheap password cost as the vaults above:
+
+| File | What it checks |
+| --- | --- |
+| `password.bunker` | opens with the password `folderbunker-test-vector`; the version 1 file was made with the engine released in FolderBunker 1.8 for iPhone |
+| `id.bunker` | opens with the FolderBunker ID whose secret seed is in `bunker-v1/id-seed.txt` (published on purpose) |
+| `damaged/*` | `password.bunker` with one change each: a word in its first line, a byte of its contents, a byte of its list of contents, an extra byte at the end and, in version 2, the end cut off. Every one must be refused |
+
+20. All of them hold what is in `bunker-v1/plain/`, plus one empty folder named `Empty folder`. Check them with:
+
+```sh
+cargo test --release --test bunker_vectors
+FB_PASSWORD=folderbunker-test-vector cargo run --release --bin fbvault -- bunker-unpack tests/vectors/bunker-v2/password.bunker ./opened
+```

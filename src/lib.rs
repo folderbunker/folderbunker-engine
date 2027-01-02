@@ -4,6 +4,7 @@
 //! FolderBunker apps (Windows; the Mac app follows the same spec) share one implementation of
 //! the vault format described in `docs/VAULT_FORMAT.md`.
 
+pub mod bunker;
 pub mod error;
 pub mod file;
 pub mod hybrid;

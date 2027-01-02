@@ -214,12 +214,12 @@ fn password_forms(password: &str) -> Vec<Zeroizing<String>> {
 }
 
 /// The NFC form a new password slot is made from.
-fn password_nfc(password: &str) -> Zeroizing<String> {
+pub(crate) fn password_nfc(password: &str) -> Zeroizing<String> {
     use unicode_normalization::UnicodeNormalization;
     Zeroizing::new(password.nfc().collect())
 }
 
-fn password_kek(password: &str, salt: &[u8], cost: KdfCost) -> Result<Zeroizing<[u8; 32]>> {
+pub(crate) fn password_kek(password: &str, salt: &[u8], cost: KdfCost) -> Result<Zeroizing<[u8; 32]>> {
     if cost.m_kib > MAX_M_KIB {
         return Err(Error::Invalid(format!("password memory cost {} KiB is above the 4 GiB limit", cost.m_kib)));
     }

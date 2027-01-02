@@ -11,6 +11,11 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 folderbunker-core = { path = ".." }
 serde_json = "1"
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
 
 # Every target throws malformed input at one parser or decryptor. None may panic, hang or
 # allocate without bound; wrong input must only ever give an error.
@@ -59,6 +64,20 @@ bench = false
 [[bin]]
 name = "file_range"
 path = "fuzz_targets/file_range.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bunker"
+path = "fuzz_targets/bunker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bunker_inside"
+path = "fuzz_targets/bunker_inside.rs"
 test = false
 doc = false
 bench = false

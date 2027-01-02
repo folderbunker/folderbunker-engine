@@ -18,6 +18,7 @@ The open-source encryption engine behind [FolderBunker](https://folderbunker.com
 | Path | What it does |
 | --- | --- |
 | `docs/VAULT_FORMAT.md` | The vault format, version 2: every key, every byte, every file on disk, plus the whole-vault integrity check, re-key and the upgrade from version 1. |
+| `docs/BUNKER_FORMAT.md` | The .bunker file format, versions 1 and 2: files and folders packed into one encrypted file that can be sent to someone. |
 | `docs/SAFETY_PASSWORDS.md` | Optional decoy and terminator passwords (iPhone): the extra slots file, the decoy vaults and what a terminator password erases. |
 | `docs/SECURITY_WHITEPAPER.md` | The security whitepaper: the design in plain language, what it resists and what it does not. |
 | `src/vault.rs` | Vault config, master key, password slot (Argon2id) and recovery slot. |
@@ -25,15 +26,16 @@ The open-source encryption engine behind [FolderBunker](https://folderbunker.com
 | `src/names.rs` | Encrypted file and folder names (AES-256-SIV). |
 | `src/tree.rs` | Encrypted folder structure, so the vault reveals no names or layout. |
 | `src/file.rs` | Encrypted file contents: AES-256-GCM in 64 KiB chunks, with truncation and reordering detection, and partial reads for video playback (`decrypt_range`). |
+| `src/bunker.rs` | Makes and opens .bunker files (versions 1 and 2), on the same building blocks as the vault. |
 | `src/integrity.rs` | Whole-vault integrity (format 2): sealed folder manifests and a sealed vault state, so deleted, swapped or rolled-back files are detected. |
 | `src/local.rs` | What each computer remembers about a vault (last seen state, config backup, crash journal). |
 | `src/store.rs` | Creating, opening, checking, upgrading and re-keying a vault on disk, with safe resume after a crash. |
 | `src/nuke.rs` | Secure delete (crypto-shredding plus overwrite). |
 | `src/safety.rs` | Decoy and terminator passwords: extra password slots tried with one Argon2id, decoy vaults up to two levels deep, and the terminator erase. |
-| `src/bin/fbvault.rs` | `fbvault`, a small command-line tool to create and read vaults. |
+| `src/bin/fbvault.rs` | `fbvault`, a small command-line tool to create and read vaults and .bunker files. |
 | `ffi/` | A C interface to the engine, used by the Mac app (Swift). |
 | `fuzz/` | Fuzz tests for every parser and for decryption (cargo-fuzz). |
-| `tests/vectors/` | Reference vaults: format 1 (Rust and Mac), format 2, an interrupted re-key and four tampered vaults. |
+| `tests/vectors/` | Reference vaults: format 1 (Rust and Mac), format 2, an interrupted re-key and four tampered vaults, and .bunker files (`bunker-v1`, `bunker-v2`). |
 
 ## How your files are protected (summary)
 
@@ -70,7 +72,11 @@ cargo run --release --bin fbvault -- create ./my-vault
 cargo run --release --bin fbvault -- put    ./my-vault / ./some-file.pdf
 cargo run --release --bin fbvault -- ls     ./my-vault
 cargo run --release --bin fbvault -- get    ./my-vault some-file.pdf ./out.pdf
+cargo run --release --bin fbvault -- bunker-pack   ./to-send.bunker ./some-file.pdf
+cargo run --release --bin fbvault -- bunker-unpack ./to-send.bunker ./opened
 ```
+
+Unpack into a new, empty folder: `bunker-unpack` follows links that are already in the output folder, keeps the files it has finished if a later one fails, and does not check the free space first.
 
 20. Run the fuzz tests (needs Rust nightly and `cargo install cargo-fuzz`); see [fuzz/README.md](fuzz/README.md):
 

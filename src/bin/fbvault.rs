@@ -14,6 +14,14 @@
 //!   fbvault rekey  <vault-dir>                   (new master key; FB_NEW_PASSWORD optional)
 //!   fbvault rekey-resume <vault-dir>             (finish an interrupted re-key)
 //!   fbvault rekey-cancel <vault-dir>             (roll back an interrupted re-key)
+//!   fbvault bunker-pack   <out.bunker> <file or folder>...   (one encrypted .bunker file)
+//!   fbvault bunker-ls     <in.bunker>
+//!   fbvault bunker-unpack <in.bunker> <out-dir>
+//!
+//! .bunker files: FB_PASSWORD sets the password (or it is asked for). FB_BUNKER_TO=<file>
+//! adds a FolderBunker ID (public ID JSON: {"x25519":..,"mlkem1024":..}) that can open it;
+//! with FB_BUNKER_TO and no FB_PASSWORD, the file has no password. FB_ID_SEED=<base64 seed>
+//! opens a .bunker with that identity instead of a password.
 //!
 //! The password is read from the FB_PASSWORD environment variable,
 //! or typed when asked (not shown on screen; asked twice when creating a vault).
@@ -25,10 +33,12 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use base64::Engine as _;
+use folderbunker_core::bunker;
 use folderbunker_core::file::plain_len;
 use folderbunker_core::store;
 use folderbunker_core::tree::{disk, DirId, EntryKind, Tree, ROOT_DIR_ID};
-use folderbunker_core::vault::{KdfCost, Vault, CONFIG_FILE};
+use folderbunker_core::vault::{check_new_password, KdfCost, Vault, CONFIG_FILE};
 use folderbunker_core::{Error, Result};
 
 /// Ask for a password. Typed at a terminal, it is not shown (echo off). Piped in (not a
@@ -121,6 +131,9 @@ fn run(args: &[String]) -> Result<()> {
         eprintln!();
         println!("re-key finished (key epoch {})", v.config.key_epoch);
         return Ok(());
+    }
+    if let Some(r) = bunker_cmd(cmd, &dir, &args[2..]) {
+        return r;
     }
     let mut v = unlock(&dir)?;
     let t = v.tree();
@@ -229,6 +242,111 @@ fn run(args: &[String]) -> Result<()> {
             println!("{total} bytes ({:.2} GB)", total as f64 / 1e9);
         }
         _ => return Err(usage()),
+    }
+    Ok(())
+}
+
+fn bunker_cmd(cmd: &str, path: &Path, rest: &[String]) -> Option<Result<()>> {
+    match cmd {
+        "bunker-pack" => Some(bunker_pack(path, rest)),
+        "bunker-ls" => Some(bunker_open(path).map(|b| {
+            for e in b.entries() {
+                if e.dir {
+                    println!("{}/", e.path);
+                } else {
+                    println!("{}  ({} bytes{})", e.path, e.size, if e.comp == "deflate" { ", compressed" } else { "" });
+                }
+            }
+        })),
+        "bunker-unpack" => Some(bunker_unpack(path, rest)),
+        _ => None,
+    }
+}
+
+fn bunker_pack(out: &Path, inputs: &[String]) -> Result<()> {
+    if inputs.is_empty() || out.exists() {
+        return Err(Error::Invalid("usage: fbvault bunker-pack <new.bunker> <file or folder>...".into()));
+    }
+    let mut recipients = vec![];
+    if let Ok(f) = std::env::var("FB_BUNKER_TO") {
+        recipients.push(serde_json::from_slice(&fs::read(f)?)?);
+    }
+    let pw = if recipients.is_empty() || std::env::var("FB_PASSWORD").is_ok() { Some(new_password()?) } else { None };
+    if let Some(pw) = &pw {
+        check_new_password(pw)?;
+    }
+    let opts = bunker::PackOptions { password: pw, cost: cost(), recipients, compress: true, password_key: None };
+    let mut w = bunker::BunkerWriter::new(BufWriter::new(File::create_new(out)?), &opts)?;
+    fn add(w: &mut bunker::BunkerWriter<BufWriter<File>>, src: &Path, name: &str) -> Result<()> {
+        let mtime = fs::metadata(src)?
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        if src.is_dir() {
+            let mut kids: Vec<_> = fs::read_dir(src)?.collect::<std::io::Result<_>>()?;
+            kids.sort_by_key(|e| e.file_name());
+            if kids.is_empty() {
+                w.add_dir(name, mtime)?;
+            }
+            for k in kids {
+                let n = k.file_name().to_string_lossy().into_owned();
+                add(w, &k.path(), &format!("{name}/{n}"))?;
+            }
+            Ok(())
+        } else {
+            w.add_file(name, mtime, BufReader::new(File::open(src)?))
+        }
+    }
+    for i in inputs {
+        let p = Path::new(i);
+        let name = p.file_name().ok_or_else(|| Error::Invalid(format!("bad input {i}")))?.to_string_lossy().into_owned();
+        add(&mut w, p, &name)?;
+    }
+    w.finish()?.flush()?;
+    println!("wrote {}", out.display());
+    Ok(())
+}
+
+fn bunker_open(path: &Path) -> Result<bunker::Bunker<BufReader<File>>> {
+    let locked = bunker::LockedBunker::open(BufReader::new(File::open(path)?))?;
+    if let Ok(seed) = std::env::var("FB_ID_SEED") {
+        let seed = base64::engine::general_purpose::STANDARD
+            .decode(seed.trim())
+            .map_err(|_| Error::Invalid("FB_ID_SEED is not base64".into()))?;
+        let seed: [u8; 32] = seed.try_into().map_err(|_| Error::Invalid("FB_ID_SEED must be 32 bytes".into()))?;
+        return locked.unlock_identity(&folderbunker_core::hybrid::Identity::from_seed(seed));
+    }
+    locked.unlock_password(&password())
+}
+
+fn bunker_unpack(path: &Path, rest: &[String]) -> Result<()> {
+    let out = PathBuf::from(rest.first().ok_or_else(|| Error::Invalid("usage: fbvault bunker-unpack <in.bunker> <out-dir>".into()))?);
+    let mut b = bunker_open(path)?;
+    for i in 0..b.entries().len() {
+        let e = b.entries()[i].clone();
+        // check_path already refused "..", absolute paths and backslashes.
+        let dest = out.join(&e.path);
+        if e.dir {
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            return Err(Error::Invalid(format!("{} already exists", dest.display())));
+        }
+        // A random name that must not exist yet, so nothing already there (or inside the .bunker) is lost.
+        let random: String = bunker::random_bytes16().iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = dest.with_file_name(format!(".{random}.fb-partial"));
+        let r = b.extract(i, BufWriter::new(File::create_new(&tmp)?));
+        if let Err(err) = r {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        fs::rename(&tmp, &dest)?;
+        println!("{}", e.path);
     }
     Ok(())
 }
